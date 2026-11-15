@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OfficeAiChat.Adapters/OfficeAiChat.Adapters.csproj" />
+    <Project Path="src/OfficeAiChat.AddIn/OfficeAiChat.AddIn.csproj" />
+    <Project Path="src/OfficeAiChat.Core/OfficeAiChat.Core.csproj" />
+    <Project Path="src/OfficeAiChat.UI/OfficeAiChat.UI.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OfficeAiChat.Core.Tests/OfficeAiChat.Core.Tests.csproj" />
+  </Folder>
+</Solution>
