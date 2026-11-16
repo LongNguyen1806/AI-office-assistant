@@ -1,0 +1,694 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using OfficeAiChat.Core.Abstractions;
+
+namespace OfficeAiChat.Core.Sessions;
+
+/// <summary>
+/// Persists per-document chat sessions under %LOCALAPPDATA%\OfficeAiChat\sessions\
+/// using a lightweight index.json for O(1) metadata lookups and retention enforcement.
+/// Also synchronizes deletion of matching Office AI conversations from agy CLI storage.
+/// </summary>
+public sealed class SessionManager : ISessionStore
+{
+    private const string OfficeAiPromptPrefix = "Bạn là trợ lý soạn thảo";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    private readonly string _sessionsDirectory;
+    private readonly string _indexFilePath;
+    private readonly int _maxMessagesPerSession;
+    private readonly IReadOnlyList<string> _agyRootDirectories;
+    private readonly object _indexGate = new();
+
+    public SessionManager(
+        string? sessionsDirectory = null,
+        int maxMessagesPerSession = 200,
+        IEnumerable<string>? agyRootDirectories = null)
+    {
+        _sessionsDirectory = sessionsDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OfficeAiChat",
+            "sessions");
+        _indexFilePath = Path.Combine(_sessionsDirectory, "index.json");
+        _maxMessagesPerSession = Math.Max(10, maxMessagesPerSession);
+
+        if (agyRootDirectories is not null)
+        {
+            _agyRootDirectories = agyRootDirectories
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(NormalizePath)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        else
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            _agyRootDirectories =
+            [
+                Path.Combine(userProfile, ".gemini", "antigravity-cli"),
+                Path.Combine(userProfile, ".gemini", "antigravity")
+            ];
+        }
+
+        Directory.CreateDirectory(_sessionsDirectory);
+    }
+
+    public ChatSession GetOrCreateForDocument(string documentPath, OfficeAppType appType)
+    {
+        var normalized = NormalizePath(documentPath);
+        if (!string.IsNullOrEmpty(normalized))
+        {
+            SessionSummary? match;
+            lock (_indexGate)
+            {
+                match = LoadOrRebuildIndexLocked()
+                    .Where(s => s.AppType == appType
+                        && string.Equals(s.DocumentPath, normalized, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(s => s.LastUpdatedAt)
+                    .FirstOrDefault();
+            }
+
+            if (match is not null)
+            {
+                var loaded = LoadSession(match.Id);
+                if (loaded is not null)
+                {
+                    return loaded;
+                }
+
+                lock (_indexGate)
+                {
+                    var idx = LoadOrRebuildIndexLocked();
+                    if (idx.RemoveAll(s => string.Equals(s.Id, match.Id, StringComparison.Ordinal)) > 0)
+                    {
+                        SaveIndexLocked(idx);
+                    }
+                }
+            }
+        }
+
+        return CreateNewSession(documentPath, appType);
+    }
+
+    public ChatSession CreateNewSession(string documentPath, OfficeAppType appType)
+    {
+        var session = new ChatSession
+        {
+            Id = GenerateSessionId(documentPath),
+            DocumentPath = NormalizePath(documentPath),
+            AppType = appType,
+            CreatedAt = DateTimeOffset.UtcNow,
+            LastUpdatedAt = DateTimeOffset.UtcNow
+        };
+        SaveSession(session);
+        return session;
+    }
+
+    public ChatSession? LoadSession(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        lock (_indexGate)
+        {
+            var filePath = GetSessionFilePath(sessionId);
+            if (!File.Exists(filePath))
+            {
+                return null;
+            }
+
+            try
+            {
+                var json = File.ReadAllText(filePath, Encoding.UTF8);
+                var session = JsonSerializer.Deserialize<ChatSession>(json, JsonOptions);
+                if (session is not null)
+                {
+                    session.Messages ??= [];
+                }
+
+                return session;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    public void SaveSession(ChatSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        session.Messages ??= [];
+
+        lock (_indexGate)
+        {
+            Directory.CreateDirectory(_sessionsDirectory);
+            session.LastUpdatedAt = DateTimeOffset.UtcNow;
+
+            if (session.Messages.Count > _maxMessagesPerSession)
+            {
+                session.Messages = session.Messages
+                    .TakeLast(_maxMessagesPerSession)
+                    .ToList();
+            }
+
+            var filePath = GetSessionFilePath(session.Id);
+            var json = JsonSerializer.Serialize(session, JsonOptions);
+            File.WriteAllText(filePath, json, Encoding.UTF8);
+            var fileSize = new FileInfo(filePath).Length;
+
+            var index = LoadOrRebuildIndexLocked();
+            index.RemoveAll(s => string.Equals(s.Id, session.Id, StringComparison.Ordinal));
+            index.Add(new SessionSummary(
+                session.Id,
+                session.DocumentPath,
+                session.AppType,
+                session.LastUpdatedAt,
+                session.Messages.Count,
+                fileSize));
+            SaveIndexLocked(index);
+        }
+    }
+
+    public bool DeleteSession(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        string? agyConversationId;
+        bool existed;
+        int removed;
+        lock (_indexGate)
+        {
+            var filePath = GetSessionFilePath(sessionId);
+            agyConversationId = TryReadAgyConversationIdFromFile(filePath);
+            existed = File.Exists(filePath);
+            if (existed)
+            {
+                File.Delete(filePath);
+            }
+
+            var index = LoadOrRebuildIndexLocked();
+            removed = index.RemoveAll(s => string.Equals(s.Id, sessionId, StringComparison.Ordinal));
+            if (removed > 0)
+            {
+                SaveIndexLocked(index);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(agyConversationId))
+        {
+            TryDeleteAgyConversation(agyConversationId);
+        }
+
+        return existed || removed > 0;
+    }
+
+    public int ClearAllSessions()
+    {
+        if (!Directory.Exists(_sessionsDirectory))
+        {
+            return 0;
+        }
+
+        var agyIdsToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var count = 0;
+
+        lock (_indexGate)
+        {
+            foreach (var file in GetSessionFiles().ToList())
+            {
+                var agyId = TryReadAgyConversationIdFromFile(file);
+                try
+                {
+                    File.Delete(file);
+                    count++;
+                    if (!string.IsNullOrWhiteSpace(agyId))
+                    {
+                        agyIdsToDelete.Add(agyId);
+                    }
+                }
+                catch
+                {
+                    // Skip locked session file without aborting cleanup of remaining files.
+                }
+            }
+
+            var remaining = RebuildIndexFromDisk();
+            SaveIndexLocked(remaining);
+        }
+
+        foreach (var agyId in agyIdsToDelete)
+        {
+            TryDeleteAgyConversation(agyId);
+        }
+
+        return count;
+    }
+
+    public int ApplyRetentionPolicy(int maxAgeDays, int maxSessionCount)
+    {
+        var agyIdsToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int deleted;
+
+        lock (_indexGate)
+        {
+            var ordered = LoadOrRebuildIndexLocked()
+                .OrderByDescending(s => s.LastUpdatedAt)
+                .ToList();
+
+            var kept = new List<SessionSummary>(ordered.Count);
+            deleted = 0;
+            var cutoff = DateTimeOffset.UtcNow.AddDays(-Math.Max(1, maxAgeDays));
+
+            for (var i = 0; i < ordered.Count; i++)
+            {
+                var item = ordered[i];
+                var isExpired = maxAgeDays > 0 && item.LastUpdatedAt < cutoff;
+                var exceedsCap = maxSessionCount > 0 && i >= maxSessionCount;
+
+                if (isExpired || exceedsCap)
+                {
+                    var filePath = GetSessionFilePath(item.Id);
+                    var agyId = TryReadAgyConversationIdFromFile(filePath);
+                    var fileRemoved = !File.Exists(filePath);
+                    if (!fileRemoved)
+                    {
+                        try
+                        {
+                            File.Delete(filePath);
+                            fileRemoved = true;
+                        }
+                        catch
+                        {
+                            // Keep summary entry if file is locked.
+                        }
+                    }
+
+                    if (fileRemoved)
+                    {
+                        if (!string.IsNullOrWhiteSpace(agyId))
+                        {
+                            agyIdsToDelete.Add(agyId);
+                        }
+
+                        deleted++;
+                    }
+                    else
+                    {
+                        kept.Add(item);
+                    }
+                }
+                else
+                {
+                    kept.Add(item);
+                }
+            }
+
+            if (deleted > 0)
+            {
+                SaveIndexLocked(kept);
+            }
+        }
+
+        foreach (var agyId in agyIdsToDelete)
+        {
+            TryDeleteAgyConversation(agyId);
+        }
+
+        return deleted;
+    }
+
+    /// <summary>
+    /// Deletes an Office AI conversation from agy CLI storage using 3 guardrails:
+    /// (1) exact UUID v4 format validation, (2) session ownership ID only, and
+    /// (3) Office AI prompt signature verification inside conversation_summaries.db.
+    /// </summary>
+    public bool TryDeleteAgyConversation(string? agyConversationId)
+    {
+        if (string.IsNullOrWhiteSpace(agyConversationId)
+            || !Guid.TryParseExact(agyConversationId.Trim(), "D", out var guid))
+        {
+            return false;
+        }
+
+        var normalizedId = guid.ToString("D").ToLowerInvariant();
+        var deletedAny = false;
+
+        foreach (var rootDir in _agyRootDirectories)
+        {
+            if (!Directory.Exists(rootDir))
+            {
+                continue;
+            }
+
+            var dbPath = Path.Combine(rootDir, "conversation_summaries.db");
+            if (!File.Exists(dbPath))
+            {
+                continue;
+            }
+
+            var (aborted, deletedRow) = TryDeleteFromSummariesDb(dbPath, normalizedId);
+            if (aborted)
+            {
+                continue;
+            }
+
+            if (deletedRow)
+            {
+                deletedAny = true;
+            }
+
+            string[] fileCandidates =
+            [
+                Path.Combine(rootDir, "conversations", $"{normalizedId}.db"),
+                Path.Combine(rootDir, "conversations", $"{normalizedId}.db-wal"),
+                Path.Combine(rootDir, "conversations", $"{normalizedId}.db-shm"),
+                Path.Combine(rootDir, "annotations", $"{normalizedId}.pbtxt"),
+                Path.Combine(rootDir, "presence", $"{normalizedId}.lock")
+            ];
+
+            foreach (var candidate in fileCandidates)
+            {
+                try
+                {
+                    if (File.Exists(candidate))
+                    {
+                        File.Delete(candidate);
+                        deletedAny = true;
+                    }
+                }
+                catch
+                {
+                    // Ignore locked or inaccessible artifacts.
+                }
+            }
+
+            var brainDir = Path.Combine(rootDir, "brain", normalizedId);
+            try
+            {
+                if (Directory.Exists(brainDir))
+                {
+                    Directory.Delete(brainDir, recursive: true);
+                    deletedAny = true;
+                }
+            }
+            catch
+            {
+                // Ignore locked brain directory.
+            }
+        }
+
+        return deletedAny;
+    }
+
+    private static (bool Aborted, bool DeletedRow) TryDeleteFromSummariesDb(string dbPath, string normalizedId)
+    {
+        var db = IntPtr.Zero;
+        try
+        {
+            if (NativeSqlite.Open(ToUtf8Null(dbPath), out db) != NativeSqlite.SqliteOk || db == IntPtr.Zero)
+            {
+                return (true, false);
+            }
+
+            _ = NativeSqlite.BusyTimeout(db, 5000);
+            var idBytes = Encoding.UTF8.GetBytes(normalizedId);
+
+            const string checkSql = "SELECT preview, title FROM conversation_summaries WHERE conversation_id = ?1;";
+            if (NativeSqlite.PrepareV2(db, ToUtf8Null(checkSql), -1, out var checkStmt, IntPtr.Zero) != NativeSqlite.SqliteOk)
+            {
+                return (true, false);
+            }
+
+            try
+            {
+                _ = NativeSqlite.BindText(checkStmt, 1, idBytes, idBytes.Length, NativeSqlite.TransientDestructor);
+                var stepRc = NativeSqlite.Step(checkStmt);
+                if (stepRc != NativeSqlite.SqliteRow)
+                {
+                    return (true, false);
+                }
+
+                var preview = ReadColumnUtf8(checkStmt, 0);
+                var title = ReadColumnUtf8(checkStmt, 1);
+                var isOfficeConversation =
+                    preview.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase)
+                    || title.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase);
+
+                if (!isOfficeConversation)
+                {
+                    return (true, false);
+                }
+            }
+            finally
+            {
+                if (checkStmt != IntPtr.Zero)
+                {
+                    _ = NativeSqlite.Finalize(checkStmt);
+                }
+            }
+
+            var deletedSummary = ExecuteIdDelete(
+                db,
+                "DELETE FROM conversation_summaries WHERE conversation_id = ?1;",
+                idBytes);
+
+            _ = ExecuteIdDelete(db, "DELETE FROM conversations_fts WHERE conversation_id = ?1;", idBytes);
+            _ = ExecuteIdDelete(db, "DELETE FROM conversation_parents WHERE conversation_id = ?1 OR parent_id = ?1;", idBytes);
+
+            return (false, deletedSummary > 0);
+        }
+        catch
+        {
+            return (true, false);
+        }
+        finally
+        {
+            if (db != IntPtr.Zero)
+            {
+                _ = NativeSqlite.Close(db);
+            }
+        }
+    }
+
+    private static int ExecuteIdDelete(IntPtr db, string sql, byte[] idBytes)
+    {
+        if (NativeSqlite.PrepareV2(db, ToUtf8Null(sql), -1, out var stmt, IntPtr.Zero) != NativeSqlite.SqliteOk)
+        {
+            return 0;
+        }
+
+        try
+        {
+            _ = NativeSqlite.BindText(stmt, 1, idBytes, idBytes.Length, NativeSqlite.TransientDestructor);
+            if (NativeSqlite.Step(stmt) != NativeSqlite.SqliteDone)
+            {
+                return 0;
+            }
+
+            return NativeSqlite.Changes(db);
+        }
+        finally
+        {
+            if (stmt != IntPtr.Zero)
+            {
+                _ = NativeSqlite.Finalize(stmt);
+            }
+        }
+    }
+
+    private static byte[] ToUtf8Null(string value) => Encoding.UTF8.GetBytes(value + "\0");
+
+    private static string ReadColumnUtf8(IntPtr stmt, int colIndex)
+    {
+        var ptr = NativeSqlite.ColumnText(stmt, colIndex);
+        return ptr == IntPtr.Zero ? string.Empty : Marshal.PtrToStringUTF8(ptr) ?? string.Empty;
+    }
+
+    private static string? TryReadAgyConversationIdFromFile(string filePath)
+    {
+        try
+        {
+            if (!File.Exists(filePath))
+            {
+                return null;
+            }
+
+            var json = File.ReadAllText(filePath, Encoding.UTF8);
+            return JsonSerializer.Deserialize<ChatSession>(json, JsonOptions)?.AgyConversationId;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static class NativeSqlite
+    {
+        internal const int SqliteOk = 0;
+        internal const int SqliteRow = 100;
+        internal const int SqliteDone = 101;
+        internal static readonly IntPtr TransientDestructor = new(-1);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_open", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int Open(byte[] filename, out IntPtr db);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_close", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int Close(IntPtr db);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_busy_timeout", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int BusyTimeout(IntPtr db, int ms);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_prepare_v2", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int PrepareV2(IntPtr db, byte[] sql, int nByte, out IntPtr stmt, IntPtr pzTail);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_bind_text", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int BindText(IntPtr stmt, int index, byte[] val, int n, IntPtr destructor);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_step", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int Step(IntPtr stmt);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_column_text", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern IntPtr ColumnText(IntPtr stmt, int iCol);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_changes", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int Changes(IntPtr db);
+
+        [DllImport("winsqlite3.dll", EntryPoint = "sqlite3_finalize", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        internal static extern int Finalize(IntPtr stmt);
+    }
+
+    public IReadOnlyList<SessionSummary> ListSessions()
+    {
+        lock (_indexGate)
+        {
+            return LoadOrRebuildIndexLocked()
+                .OrderByDescending(s => s.LastUpdatedAt)
+                .ToList();
+        }
+    }
+
+    public long GetTotalStorageBytes()
+    {
+        lock (_indexGate)
+        {
+            return LoadOrRebuildIndexLocked().Sum(s => s.SizeBytes);
+        }
+    }
+
+    private List<SessionSummary> LoadOrRebuildIndexLocked()
+    {
+        if (File.Exists(_indexFilePath))
+        {
+            try
+            {
+                var json = File.ReadAllText(_indexFilePath, Encoding.UTF8);
+                var parsed = JsonSerializer.Deserialize<List<SessionSummary>>(json, JsonOptions);
+                if (parsed is not null)
+                {
+                    return parsed;
+                }
+            }
+            catch
+            {
+                // Rebuild index if corrupted.
+            }
+        }
+
+        var rebuilt = RebuildIndexFromDisk();
+        SaveIndexLocked(rebuilt);
+        return rebuilt;
+    }
+
+    private List<SessionSummary> RebuildIndexFromDisk()
+    {
+        var result = new List<SessionSummary>();
+        foreach (var file in GetSessionFiles())
+        {
+            try
+            {
+                var json = File.ReadAllText(file, Encoding.UTF8);
+                var session = JsonSerializer.Deserialize<ChatSession>(json, JsonOptions);
+                if (session is not null)
+                {
+                    session.Messages ??= [];
+                    result.Add(new SessionSummary(
+                        session.Id,
+                        session.DocumentPath,
+                        session.AppType,
+                        session.LastUpdatedAt,
+                        session.Messages.Count,
+                        new FileInfo(file).Length));
+                }
+            }
+            catch
+            {
+                // Skip corrupted session files.
+            }
+        }
+
+        return result;
+    }
+
+    private void SaveIndexLocked(List<SessionSummary> index)
+    {
+        Directory.CreateDirectory(_sessionsDirectory);
+        File.WriteAllText(_indexFilePath, JsonSerializer.Serialize(index, JsonOptions), Encoding.UTF8);
+    }
+
+    private IEnumerable<string> GetSessionFiles()
+    {
+        if (!Directory.Exists(_sessionsDirectory))
+        {
+            return [];
+        }
+
+        return Directory.EnumerateFiles(_sessionsDirectory, "*.json")
+            .Where(f => !string.Equals(Path.GetFileName(f), "index.json", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private string GetSessionFilePath(string sessionId)
+    {
+        var safeId = string.Concat((sessionId ?? string.Empty).Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'));
+        if (string.IsNullOrEmpty(safeId) || string.Equals(safeId, "index", StringComparison.OrdinalIgnoreCase))
+        {
+            safeId = $"session_{safeId}";
+        }
+
+        return Path.Combine(_sessionsDirectory, $"{safeId}.json");
+    }
+
+    private static string NormalizePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return Path.GetFullPath(path.Trim());
+        }
+        catch
+        {
+            return path.Trim();
+        }
+    }
+
+    private static string GenerateSessionId(string documentPath)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(documentPath ?? string.Empty)))[..8];
+        return $"{hash.ToLowerInvariant()}_{DateTimeOffset.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid().ToString("N")[..6]}";
+    }
+}
