@@ -1,0 +1,147 @@
+using System.Dynamic;
+using System.Reflection;
+using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Scripting;
+using Microsoft.CodeAnalysis.Scripting;
+using Microsoft.CodeAnalysis.Scripting.Hosting;
+using OfficeAiChat.Core.Scripting;
+
+namespace OfficeAiChat.Adapters.Scripting;
+
+/// <summary>
+/// Validates, compiles, and executes restricted Roslyn C# scripts against Office COM globals.
+/// </summary>
+internal static class OfficeScriptRunner
+{
+    public const int DefaultQueryMaxOutputLength = 24000;
+
+    private static readonly IReadOnlyList<Assembly> RestrictedReferences = BuildRestrictedReferences();
+    private static readonly ScriptOptions RestrictedOptions = BuildRestrictedOptions(RestrictedReferences);
+    private static readonly InteractiveAssemblyLoader SharedAssemblyLoader = BuildAssemblyLoader(RestrictedReferences);
+
+    public static (Script<object>? CompiledScript, string? ErrorMessage) ValidateAndCompile(string code)
+    {
+        var validation = OfficeScriptSecurityValidator.Validate(code);
+        if (!validation.IsValid)
+        {
+            return (null, validation.ErrorMessage);
+        }
+
+        try
+        {
+            var script = CSharpScript.Create<object>(
+                code,
+                RestrictedOptions,
+                typeof(OfficeScriptGlobals),
+                SharedAssemblyLoader);
+
+            var diagnostics = script.Compile();
+            var errors = diagnostics
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .Select(d => d.ToString())
+                .ToList();
+
+            if (errors.Count > 0)
+            {
+                return (null, "Lỗi biên dịch C#:\n" + string.Join("\n", errors));
+            }
+
+            return (script, null);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Lỗi biên dịch script: {ex.Message}");
+        }
+    }
+
+    public static object? ExecuteCompiled(Script<object> script, OfficeScriptGlobals globals)
+    {
+        var prevCtx = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            return script.RunAsync(globals).GetAwaiter().GetResult().ReturnValue;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prevCtx);
+        }
+    }
+
+    public static string FormatOutput(StringBuilder printLog, object? returnValue, int maxLength = 6000)
+    {
+        var sb = new StringBuilder();
+        var logged = printLog.ToString().Trim();
+        if (!string.IsNullOrEmpty(logged))
+        {
+            sb.Append(logged);
+        }
+
+        if (returnValue is not null)
+        {
+            var retText = Convert.ToString(returnValue)?.Trim();
+            if (!string.IsNullOrEmpty(retText))
+            {
+                if (sb.Length > 0)
+                {
+                    sb.AppendLine();
+                }
+
+                sb.Append(retText);
+            }
+        }
+
+        var combined = sb.ToString().Trim();
+        if (combined.Length > maxLength)
+        {
+            return combined[..maxLength] + "\n... (đã cắt bớt do vượt giới hạn hiển thị)";
+        }
+
+        return combined;
+    }
+
+    private static IReadOnlyList<Assembly> BuildRestrictedReferences()
+    {
+        var refs = new List<Assembly>
+        {
+            typeof(object).Assembly,
+            typeof(Enumerable).Assembly,
+            typeof(Microsoft.CSharp.RuntimeBinder.Binder).Assembly,
+            typeof(ExpandoObject).Assembly,
+            typeof(OfficeScriptGlobals).Assembly
+        };
+
+        foreach (var asmName in new[] { "System.Runtime", "System.Collections", "System.Dynamic.Runtime", "netstandard" })
+        {
+            try
+            {
+                refs.Add(Assembly.Load(asmName));
+            }
+            catch
+            {
+                // Ignore if not separately present on target runtime.
+            }
+        }
+
+        return refs.Distinct().ToArray();
+    }
+
+    private static ScriptOptions BuildRestrictedOptions(IReadOnlyList<Assembly> references)
+    {
+        return ScriptOptions.Default
+            .WithReferences(references)
+            .WithImports("System", "System.Linq", "System.Collections.Generic", "System.Text");
+    }
+
+    private static InteractiveAssemblyLoader BuildAssemblyLoader(IReadOnlyList<Assembly> references)
+    {
+        var loader = new InteractiveAssemblyLoader();
+        foreach (var asm in references)
+        {
+            loader.RegisterDependency(asm);
+        }
+
+        return loader;
+    }
+}
