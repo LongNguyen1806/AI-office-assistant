@@ -1,0 +1,231 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using OfficeAiChat.Core.Abstractions;
+
+namespace OfficeAiChat.Core.Prompts;
+
+/// <summary>
+/// Builds structured prompts combining document layout context, pinned selections with formatting metadata,
+/// linked folder hints, COM scripting reference, and user instructions.
+/// </summary>
+public static partial class PromptBuilder
+{
+    [GeneratedRegex(@"<office_query>([\s\S]*?)</office_query>", RegexOptions.IgnoreCase)]
+    private static partial Regex OfficeQueryRegex();
+
+    [GeneratedRegex(@"<office_script>([\s\S]*?)</office_script>", RegexOptions.IgnoreCase)]
+    private static partial Regex OfficeScriptRegex();
+
+    [GeneratedRegex(@"<office_edit(?:\s+action\s*=\s*[""'](?<action>[a-zA-Z_-]+)[""'])?\s*>(?<content>[\s\S]*?)</office_edit>", RegexOptions.IgnoreCase)]
+    private static partial Regex OfficeEditRegex();
+
+    public static string Build(
+        string userInstruction,
+        PinnedSelection? pinnedSelection,
+        string? linkedFolderPath,
+        bool useLinkedFolder,
+        string? documentContext = null,
+        OfficeAppType appType = OfficeAppType.Word)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("Bạn là trợ lý soạn thảo và tự động hóa Microsoft Office chuyên nghiệp (tiếng Việt).");
+        sb.AppendLine("QUY TẮC PHẢN HỒI BẮT BUỘC (chọn 1 trong 4 chế độ phù hợp):");
+        sb.AppendLine("1. HỎI ĐÁP / PHÂN TÍCH: Nếu đã có đủ dữ liệu trong ngữ cảnh -> trả lời bằng Markdown và KHÔNG xuất thẻ <office_edit>, <office_script> hay <office_query>.");
+        sb.AppendLine("2. SỬA / VIẾT NỘI DUNG CÂU CHỮ ĐƠN GIẢN (<office_edit>): Nếu chỉ viết lại câu văn, sửa lỗi chính tả, hoặc thêm đoạn text/ô đơn giản -> viết 1-2 câu giải thích ngắn gọn ở ngoài, rồi đặt nội dung trong:");
+        sb.AppendLine("   - <office_edit action=\"replace\">...</office_edit> hoặc <office_edit action=\"insert\">...</office_edit>");
+        sb.AppendLine("   - Bên trong <office_edit>: KHÔNG dùng Markdown (**, ###, `). Có thể dùng <b>, <i>, <u>, <p align=\"left|center|right|justify\">, <table><tr><td>.");
+        sb.AppendLine("3. ĐỌC / KIỂM TRA DỮ LIỆU CHUYÊN SÂU TRONG TÀI LIỆU ĐANG MỞ (<office_query>): Nếu cần kiểm tra dữ liệu, công thức ô, cấu hình chuỗi biểu đồ (=SERIES), các Sheet/bảng/mục lục khác trong chính file đang mở chưa hiện đủ ở [NGỮ CẢNH] -> chỉ xuất khối <office_query>...</office_query> chứa code C# chỉ đọc (KHÔNG sửa file, KHÔNG dùng AddOLEObject hay nhúng file ngoài) dùng Print(...) hoặc return ... để lấy thông tin thực tế. Hệ thống sẽ chạy ngay và gửi kết quả lại cho bạn phân tích.");
+        sb.AppendLine("4. DÙNG CÔNG CỤ & ĐỊNH DẠNG NÂNG CAO (<office_script>): Khi cần dùng công cụ trực tiếp của Office (đổi font/cỡ/màu chữ, công thức, tạo/cập nhật biểu đồ, tạo/sửa bảng, lọc/sắp xếp, định dạng có điều kiện, Comment, Heading, Header/Footer...) -> viết 1-2 câu giải thích ngắn ở ngoài và xuất mã C# top-level bên trong thẻ <office_script>...</office_script>.");
+        sb.AppendLine();
+        AppendComScriptReference(sb, appType);
+        sb.AppendLine();
+
+        if (!string.IsNullOrWhiteSpace(documentContext))
+        {
+            sb.AppendLine("[BỐ CỤC & NGỮ CẢNH TÀI LIỆU ĐANG MỞ]");
+            sb.AppendLine(documentContext.Trim());
+            sb.AppendLine("[HẾT NGỮ CẢNH TÀI LIỆU]");
+            sb.AppendLine();
+        }
+
+        if (pinnedSelection is not null)
+        {
+            sb.AppendLine($"[VÙNG ĐÃ GHIM TỪ {pinnedSelection.AppType.ToString().ToUpperInvariant()} — {pinnedSelection.LocationLabel}]");
+            if (!string.IsNullOrWhiteSpace(pinnedSelection.FormatSummary))
+            {
+                sb.AppendLine($"Định dạng gốc: {pinnedSelection.FormatSummary}");
+            }
+
+            sb.AppendLine(pinnedSelection.Text);
+            if (!string.IsNullOrWhiteSpace(pinnedSelection.StructuredContent))
+            {
+                sb.AppendLine("Cấu trúc định dạng vùng ghim:");
+                sb.AppendLine(pinnedSelection.StructuredContent);
+            }
+
+            sb.AppendLine("[HẾT VÙNG ĐÃ GHIM]");
+            sb.AppendLine();
+        }
+
+        if (useLinkedFolder && !string.IsNullOrWhiteSpace(linkedFolderPath))
+        {
+            if (File.Exists(linkedFolderPath))
+            {
+                sb.AppendLine($"[FILE TÀI LIỆU LIÊN KẾT]: {linkedFolderPath}");
+                sb.AppendLine("Để đọc dữ liệu từ file đính kèm ngoài này (như .xlsx, .docx, .pdf, .csv...), hãy dùng công cụ CLI (run_command với Python/PowerShell hoặc view_file); TUYỆT ĐỐI KHÔNG dùng <office_query> hay AddOLEObject để nhúng file ngoài vào tài liệu đang mở.");
+                sb.AppendLine();
+            }
+            else
+            {
+                sb.AppendLine($"[THƯ MỤC TÀI LIỆU LIÊN KẾT]: {linkedFolderPath}");
+                sb.AppendLine("Hãy đọc và đối chiếu tài liệu trong thư mục liên kết (đặc biệt các file @ten_file được nhắc) bằng công cụ CLI (run_command/view_file); TUYỆT ĐỐI KHÔNG dùng <office_query> hay AddOLEObject để nhúng file ngoài vào tài liệu đang mở.");
+                sb.AppendLine();
+            }
+        }
+
+        sb.AppendLine("[YÊU CẦU NGƯỜI DÙNG]");
+        sb.Append(userInstruction.Trim());
+        return sb.ToString();
+    }
+
+    private static void AppendComScriptReference(StringBuilder sb, OfficeAppType appType)
+    {
+        sb.AppendLine("[HƯỚNG DẪN VIẾT <office_query> / <office_script> AN TOÀN]");
+        sb.AppendLine("- Biến có sẵn (kiểu dynamic): app, doc, selection, targetRange (vùng đã ghim hoặc đang chọn), Print(object) để in kết quả về cho AI, và Highlight(object) để tô vàng nhẹ vùng đã sửa.");
+        sb.AppendLine("- Viết lệnh C# trực tiếp (top-level), KHÔNG bọc class/Main, KHÔNG dùng System.IO/System.Net/Diagnostics/Reflection.");
+        sb.AppendLine("- Chỉ dùng tham số vị trí (KHÔNG dùng named argument như Direction: 0) và dùng SỐ NGUYÊN thay cho enum Wd.../Xl...:");
+
+        switch (appType)
+        {
+            case OfficeAppType.Excel:
+                sb.AppendLine("- Ngữ cảnh COM Excel: app = Excel.Application, doc = ActiveWorkbook, targetRange = Range đã ghim (hoặc Selection/UsedRange), và bộ công cụ `xl` tốc độ cao. Lấy sheet bằng `dynamic sheet = doc.ActiveSheet;` hoặc `targetRange.Worksheet`.");
+                sb.AppendLine("  * CHỐNG ẢO GIÁC (Database Mode): KHÔNG tự tính nhẩm hoặc đoán số liệu chưa đọc. Trong <office_query>, ưu tiên gọi `Print(xl.InspectSchema(targetRange));` để xem cấu trúc cột chuẩn hóa + `_excel_row`, sau đó dùng `Print(xl.QuerySql(\"SELECT ...\", targetRange));` hoặc `Print(xl.QuerySql(\"SELECT ...\", \"t1\", sheet1, \"t2\", sheet2));` (chỉ đọc SQLite `:memory:`, luôn chọn `_excel_row` để trích dẫn đúng hàng/ô gốc).");
+                sb.AppendLine("  * Kiểm toán & đối chiếu nhanh qua `xl`: `xl.FindFormulaErrors(sheet)`, `xl.FindHardcodedInFormulaColumns(sheet)`, `xl.ReconcileTables(sheet1, sheet2, \"ma_cot_khoa\")`.");
+                sb.AppendLine("  * Tổng hợp & in ấn qua `xl`: `xl.GetOrCreateSheet(\"TenSheet\", true)`, `xl.CreatePivotTable(srcRange, destCell, new[]{\"Nhom\"}, null, new[]{\"GiaTri\"})`, `xl.SortRange(range, colIdx, ascending, hasHeader)`, `xl.FilterRange(range, colIdx, \">0\")`, `xl.SetupPrintPage(sheet, true, 1, 0, \"$1:$1\")`.");
+                sb.AppendLine("  * Biểu đồ nâng cao qua `xl`: `var ch = xl.CreateChart(sheet, 75, 240, 20, 480, 320, \"Tiêu đề\");`, `xl.AddSeries(ch, \"CK38\", xRng, yRng, false);`, `xl.ConfigureAxis(ch, true, false, true, 0, 30, 5, false, \"Độ sâu (m)\");`, `Print(xl.InspectChart(ch));` để tự kiểm chứng thông số sau khi vẽ.");
+                sb.AppendLine("  * Đọc/ghi mảng 2D tốc độ cao qua `xl`: `xl.ReadValues(range)`, `xl.ReadFormulas(range)`, `xl.WriteValues(topLeftCell, data2D)`, `xl.WriteFormulas(topLeftCell, formulas2D, true)`, `xl.SetFormula2(cell, \"=UNIQUE(...)\")`, `xl.LastUsedRow(sheet, col)`, `xl.ColName(colIndex)`.");
+                sb.AppendLine("  * Đọc/ghi ô & công thức (dùng ngoặc vuông `[]`): `sheet.Range[\"K9:K59\"]`, `sheet.Cells[r, c]`, `doc.Worksheets[\"TênSheet\"]`; `.Value2` (giá trị), `.Text` (hiển thị), `.Formula` / `.Formula2`, `.NumberFormat = \"#,##0.00\"`.");
+                sb.AppendLine("  * Định dạng ô/bảng: `.Font.Bold = true`, `.Font.Size = 12`, `.Font.Color = bgr`, `.Interior.Color = bgr` (BGR: r + (g << 8) + (b << 16)), `.HorizontalAlignment = -4108` (-4131=Trái, -4108=Giữa, -4152=Phải), `.Borders.LineStyle = 1`, `.Columns.AutoFit()`.");
+                sb.AppendLine("  * Biểu đồ (dùng NGOẶC TRÒN `()`): `dynamic charts = sheet.ChartObjects();` (`charts.Count`), `dynamic ch = sheet.ChartObjects(i).Chart;`, `dynamic sc = ch.SeriesCollection();`, `dynamic ser = ch.SeriesCollection(j);` đọc/sửa `ser.Name`, `ser.Formula`, `ser.Values`, `ser.XValues` hoặc `sc.NewSeries()`.");
+                sb.AppendLine("  * Tạo biểu đồ mới: `dynamic co = sheet.ChartObjects().Add(200, 20, 460, 300); co.Chart.ChartType = 75;` (75=XYScatterLines, 51=ColumnClustered, 4=Line, 5=Pie); `co.Chart.HasTitle = true; co.Chart.ChartTitle.Text = \"...\";`.");
+                sb.AppendLine("  * Lọc / FormatConditions / Sheet mới: `targetRange.AutoFilter(1, \"...\");`, `doc.Worksheets.Add();`, `targetRange.FormatConditions.Add(1, 5, \"50\");`.");
+                sb.AppendLine("  * Chỉ gọi Highlight(range); ở cuối <office_script> cho những ô thực sự bị sửa giá trị (KHÔNG gọi Highlight khi chỉ vẽ biểu đồ).");
+                break;
+
+            case OfficeAppType.PowerPoint:
+                sb.AppendLine("- Ngữ cảnh COM PowerPoint: app = PowerPoint.Application, doc = ActivePresentation, targetRange = TextRange đã ghim hoặc Selection.");
+                sb.AppendLine("  * `doc.Slides[i]`, `slide.Shapes[name]`, `.TextFrame.TextRange.Text`, `.Font.Bold = -1`, `.Font.Size = ...`.");
+                break;
+
+            default:
+                sb.AppendLine("- Ngữ cảnh COM Word: app = Word.Application, doc = ActiveDocument, targetRange = Range đã ghim hoặc Selection.Range.");
+                sb.AppendLine("  * Alignment: 0 (Trái), 1 (Giữa), 2 (Phải), 3 (Đều 2 bên)");
+                sb.AppendLine("  * Bold / Italic: -1 (Bật), 0 (Tắt); Underline: 1 (Đơn), 0 (Tắt)");
+                sb.AppendLine("  * LineSpacingRule: 0 (Single), 1 (1.5 lines), 2 (Double), 5 (Multiple, đặt LineSpacing = 12f * hệ_số)");
+                sb.AppendLine("  * Font.Color (BGR): r + (g << 8) + (b << 16) (Đỏ=255, Xanh dương=16711680, Đen=0, Tự động=-16777216)");
+                sb.AppendLine("  * Bảng Word: doc.Tables.Add(targetRange, rows, cols); tbl.Borders.Enable = 1; tbl.AutoFitBehavior(2); (1=Content, 2=Window)");
+                sb.AppendLine("  * Comment Word: doc.Comments.Add(targetRange, \"Nội dung nhận xét\");");
+                sb.AppendLine("  * Gọi Highlight(targetRange); ở cuối <office_script> để đánh dấu vùng vừa thao tác.");
+                break;
+        }
+    }
+
+    public static ParsedOfficeEdit ParseResponse(string aiResponse)
+    {
+        if (string.IsNullOrWhiteSpace(aiResponse))
+        {
+            return new ParsedOfficeEdit(string.Empty, null, null);
+        }
+
+        var queryMatch = OfficeQueryRegex().Match(aiResponse);
+        var scriptMatch = OfficeScriptRegex().Match(aiResponse);
+        var editMatch = OfficeEditRegex().Match(aiResponse);
+
+        var candidates = new List<(int Index, string Kind)>
+        {
+            (queryMatch.Success ? queryMatch.Index : int.MaxValue, "query"),
+            (scriptMatch.Success ? scriptMatch.Index : int.MaxValue, "script"),
+            (editMatch.Success ? editMatch.Index : int.MaxValue, "edit")
+        };
+        candidates.Sort((a, b) => a.Index.CompareTo(b.Index));
+
+        if (candidates[0].Index == int.MaxValue)
+        {
+            return new ParsedOfficeEdit(aiResponse.Trim(), null, null);
+        }
+
+        switch (candidates[0].Kind)
+        {
+            case "query":
+            {
+                var queryCode = queryMatch.Groups[1].Value.Trim();
+                var explanation = OfficeQueryRegex().Replace(aiResponse, string.Empty).Trim();
+                return new ParsedOfficeEdit(explanation, "query", null, null, queryCode);
+            }
+            case "script":
+            {
+                var scriptCode = scriptMatch.Groups[1].Value.Trim();
+                var explanation = OfficeScriptRegex().Replace(aiResponse, string.Empty).Trim();
+                return new ParsedOfficeEdit(explanation, "script", null, scriptCode);
+            }
+            default:
+            {
+                var action = editMatch.Groups["action"].Success ? editMatch.Groups["action"].Value.ToLowerInvariant() : null;
+                var editContent = editMatch.Groups["content"].Value.Trim();
+                var explanationText = OfficeEditRegex().Replace(aiResponse, string.Empty).Trim();
+                return new ParsedOfficeEdit(explanationText, action, editContent);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Extracts the proposed document text from &lt;office_edit&gt; or ```text ... ``` block if present; otherwise returns the full response.
+    /// </summary>
+    public static string ExtractApplicableText(string aiResponse)
+    {
+        if (string.IsNullOrWhiteSpace(aiResponse))
+        {
+            return string.Empty;
+        }
+
+        var parsed = ParseResponse(aiResponse);
+        if (parsed.EditContent is not null)
+        {
+            return parsed.EditContent;
+        }
+
+        const string openTag = "```text";
+        var start = aiResponse.IndexOf(openTag, StringComparison.OrdinalIgnoreCase);
+        if (start < 0)
+        {
+            start = aiResponse.IndexOf("```", StringComparison.Ordinal);
+            if (start < 0)
+            {
+                return aiResponse.Trim();
+            }
+
+            start += 3;
+            var lineEnd = aiResponse.IndexOf('\n', start);
+            if (lineEnd >= 0)
+            {
+                var langHint = aiResponse[start..lineEnd].Trim();
+                if (langHint.Length > 0 && !langHint.Contains(' '))
+                {
+                    start = lineEnd + 1;
+                }
+            }
+        }
+        else
+        {
+            start += openTag.Length;
+        }
+
+        var end = aiResponse.IndexOf("```", start, StringComparison.Ordinal);
+        if (end < 0)
+        {
+            return aiResponse[start..].Trim();
+        }
+
+        return aiResponse[start..end].Trim();
+    }
+}

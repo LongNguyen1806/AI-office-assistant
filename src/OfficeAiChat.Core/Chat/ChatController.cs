@@ -1,0 +1,456 @@
+using System.Text;
+using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Config;
+using OfficeAiChat.Core.Prompts;
+
+namespace OfficeAiChat.Core.Chat;
+
+/// <summary>
+/// Coordinates explicit pinning, document context capture, streaming agy CLI calls,
+/// direct native edits & Roslyn COM scripting with self-healing retries, and session persistence.
+/// </summary>
+public sealed class ChatController
+{
+    private const int MaxScriptSelfHealRetries = 2;
+    private const int MaxQueryRounds = 6;
+
+    private readonly IAgyClient _agyClient;
+    private readonly IOfficeAdapter _officeAdapter;
+    private readonly ISessionStore _sessionStore;
+    private readonly AppSettings _settings;
+    private readonly Dictionary<string, SendMessageResult> _committedOperations = new(StringComparer.Ordinal);
+    private readonly Queue<string> _committedOperationOrder = new();
+    private readonly HashSet<string> _inFlightOperations = new(StringComparer.Ordinal);
+    private readonly object _cacheGate = new();
+    private readonly SemaphoreSlim _turnGate = new(1, 1);
+    private const int MaxCommittedOperationsCache = 50;
+
+    public ChatSession ActiveSession { get; private set; }
+    public PinnedSelection? CurrentPin { get; private set; }
+    public bool UseLinkedFolder { get; set; } = true;
+
+    public ChatController(
+        IAgyClient agyClient,
+        IOfficeAdapter officeAdapter,
+        ISessionStore sessionStore,
+        AppSettings? settings = null)
+    {
+        _agyClient = agyClient;
+        _officeAdapter = officeAdapter;
+        _sessionStore = sessionStore;
+        _settings = settings ?? new AppSettings();
+
+        var docPath = _officeAdapter.GetActiveDocumentPath();
+        ActiveSession = _sessionStore.GetOrCreateForDocument(docPath, _officeAdapter.AppType);
+    }
+
+    /// <summary>
+    /// Explicitly captures and pins the current Office selection. Never called implicitly on cursor move.
+    /// </summary>
+    public async Task<PinnedSelection?> PinCurrentSelectionAsync()
+    {
+        var captured = await _officeAdapter.CaptureCurrentSelectionAsync();
+        if (captured is null || string.IsNullOrWhiteSpace(captured.Text))
+        {
+            return null;
+        }
+
+        if (CurrentPin is not null)
+        {
+            await _officeAdapter.ReleasePinAsync(CurrentPin.PinId);
+        }
+
+        CurrentPin = captured;
+        return CurrentPin;
+    }
+
+    public async Task UnpinAsync()
+    {
+        var pin = CurrentPin;
+        if (pin is null)
+        {
+            return;
+        }
+
+        CurrentPin = null;
+        await _officeAdapter.ReleasePinAsync(pin.PinId);
+    }
+
+    public void SetLinkedFolder(string? folderPath)
+    {
+        ActiveSession.LinkedFolderPath = folderPath;
+        _sessionStore.SaveSession(ActiveSession);
+    }
+
+    public async Task<string> SendMessageAsync(
+        string userInstruction,
+        string? model = null,
+        Action<string>? onTextDelta = null,
+        CancellationToken cancellationToken = default,
+        string? effort = null)
+    {
+        var result = await SendMessageWithAutoEditAsync(
+            userInstruction,
+            model,
+            onTextDelta,
+            cancellationToken,
+            effort);
+        return result.FullResponse;
+    }
+
+    public async Task<SendMessageResult> SendMessageWithAutoEditAsync(
+        string userInstruction,
+        string? model = null,
+        Action<string>? onTextDelta = null,
+        CancellationToken cancellationToken = default,
+        string? effort = null,
+        string? idempotencyKey = null)
+    {
+        if (string.IsNullOrWhiteSpace(userInstruction))
+        {
+            throw new ArgumentException("Yêu cầu không được để trống.", nameof(userInstruction));
+        }
+
+        var session = ActiveSession;
+        var hasExplicitKey = !string.IsNullOrWhiteSpace(idempotencyKey);
+        var operationKey = hasExplicitKey
+            ? $"{session.Id}:{idempotencyKey!.Trim()}"
+            : $"{session.Id}:{Guid.NewGuid():N}";
+
+        lock (_cacheGate)
+        {
+            if (_committedOperations.TryGetValue(operationKey, out var cachedResult))
+            {
+                return cachedResult;
+            }
+
+            if (!_inFlightOperations.Add(operationKey))
+            {
+                throw new InvalidOperationException("Yêu cầu này đang được xử lý (trùng IdempotencyKey).");
+            }
+        }
+
+        await _turnGate.WaitAsync(cancellationToken);
+        try
+        {
+            session = ActiveSession;
+            var pinSnapshot = CurrentPin;
+            var prevConversationId = session.AgyConversationId;
+
+            var docContext = await _officeAdapter.GetDocumentContextAsync(pinSnapshot?.PinId);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var prompt = PromptBuilder.Build(
+                userInstruction,
+                pinSnapshot,
+                session.LinkedFolderPath,
+                UseLinkedFolder,
+                docContext,
+                _officeAdapter.AppType);
+
+            var resolvedModel = model ?? _settings.DefaultModel;
+            var resolvedEffort = effort ?? _settings.DefaultEffort;
+            var normalizedEffort = string.IsNullOrWhiteSpace(resolvedEffort) ? null : resolvedEffort;
+
+            string fullResponse;
+            try
+            {
+                fullResponse = await StreamAgyTurnAsync(
+                    session,
+                    prompt,
+                    resolvedModel,
+                    normalizedEffort,
+                    onTextDelta,
+                    cancellationToken);
+            }
+            catch
+            {
+                session.AgyConversationId = prevConversationId;
+                throw;
+            }
+
+            session.Messages.Add(new ChatMessage(
+                "user",
+                userInstruction.Trim(),
+                DateTimeOffset.UtcNow,
+                pinSnapshot?.Text));
+            session.Messages.Add(new ChatMessage(
+                "assistant",
+                fullResponse,
+                DateTimeOffset.UtcNow));
+            _sessionStore.SaveSession(session);
+
+            var parsed = PromptBuilder.ParseResponse(fullResponse);
+            var queryRound = 0;
+            while (!string.IsNullOrWhiteSpace(parsed.QueryCode)
+                && queryRound < MaxQueryRounds)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                queryRound++;
+                var queryResult = await _officeAdapter.ExecuteOfficeQueryAsync(parsed.QueryCode, pinSnapshot?.PinId);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var followUpPrompt = queryResult.Success
+                    ? $"[KẾT QUẢ TRUY VẤN TỪ {_officeAdapter.AppType.ToString().ToUpperInvariant()}]:\n{queryResult.Output}\n\n" +
+                      "Dựa trên dữ liệu thực tế vừa đọc được ở trên, hãy trả lời chính xác yêu cầu của người dùng " +
+                      "(hoặc nếu cần thao tác thêm hãy xuất <office_script> / <office_query> tiếp theo)."
+                    : $"Script C# trong <office_query> vừa chạy gặp lỗi:\n{queryResult.ErrorMessage}\n" +
+                      "Hãy sửa lại đoạn code chỉ đọc trong <office_query>...</office_query> " +
+                      "(dùng biến app, doc, selection, targetRange, Print; chỉ dùng tham số vị trí và số nguyên thay cho enum).";
+
+                fullResponse = await StreamAgyTurnAsync(
+                    session,
+                    followUpPrompt,
+                    resolvedModel,
+                    normalizedEffort,
+                    onTextDelta,
+                    cancellationToken);
+
+                session.Messages.Add(new ChatMessage(
+                    "assistant",
+                    fullResponse,
+                    DateTimeOffset.UtcNow));
+                _sessionStore.SaveSession(session);
+
+                parsed = PromptBuilder.ParseResponse(fullResponse);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var explanationText = parsed.ExplanationText;
+            if (!string.IsNullOrWhiteSpace(parsed.QueryCode) && string.IsNullOrWhiteSpace(explanationText))
+            {
+                explanationText = "Đã đọc dữ liệu từ tài liệu nhưng vượt quá số lượt truy vấn liên tiếp.";
+            }
+
+            var autoApplied = false;
+            string? appliedAction = null;
+
+            if (!string.IsNullOrWhiteSpace(parsed.ScriptCode))
+            {
+                var scriptExecution = await ExecuteScriptWithRetryAsync(
+                    session,
+                    pinSnapshot?.PinId,
+                    fullResponse,
+                    parsed,
+                    resolvedModel,
+                    normalizedEffort,
+                    onTextDelta,
+                    cancellationToken);
+
+                fullResponse = scriptExecution.FullResponse;
+                explanationText = scriptExecution.ExplanationText;
+                autoApplied = scriptExecution.Success;
+                appliedAction = autoApplied ? "script" : null;
+
+                if (autoApplied && CurrentPin?.PinId == pinSnapshot?.PinId && CurrentPin is not null)
+                {
+                    await UnpinAsync();
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(parsed.EditContent))
+            {
+                if (pinSnapshot is not null && !string.Equals(parsed.Action, "insert", StringComparison.OrdinalIgnoreCase))
+                {
+                    autoApplied = await ApplyReplacePinnedAsync(parsed.EditContent);
+                    appliedAction = autoApplied ? "replace" : null;
+                }
+                else
+                {
+                    autoApplied = await ApplyInsertAfterAsync(parsed.EditContent);
+                    appliedAction = autoApplied ? "insert" : null;
+                }
+            }
+
+            var finalResult = new SendMessageResult(fullResponse, explanationText, autoApplied, appliedAction);
+            if (autoApplied || hasExplicitKey)
+            {
+                lock (_cacheGate)
+                {
+                    if (!_committedOperations.ContainsKey(operationKey))
+                    {
+                        while (_committedOperations.Count >= MaxCommittedOperationsCache &&
+                               _committedOperationOrder.TryDequeue(out var oldestKey))
+                        {
+                            _committedOperations.Remove(oldestKey);
+                        }
+
+                        _committedOperationOrder.Enqueue(operationKey);
+                    }
+
+                    _committedOperations[operationKey] = finalResult;
+                }
+            }
+
+            return finalResult;
+        }
+        finally
+        {
+            _turnGate.Release();
+            lock (_cacheGate)
+            {
+                _inFlightOperations.Remove(operationKey);
+            }
+        }
+    }
+
+    private async Task<(bool Success, string FullResponse, string ExplanationText)> ExecuteScriptWithRetryAsync(
+        ChatSession session,
+        string? pinId,
+        string initialFullResponse,
+        ParsedOfficeEdit initialParsed,
+        string model,
+        string? effort,
+        Action<string>? onTextDelta,
+        CancellationToken cancellationToken)
+    {
+        var currentResponse = initialFullResponse;
+        var currentParsed = initialParsed;
+        var currentCode = initialParsed.ScriptCode ?? string.Empty;
+        var scriptResult = await _officeAdapter.ExecuteOfficeScriptAsync(currentCode, pinId);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var retryCount = 0;
+        while (!scriptResult.Success && retryCount < MaxScriptSelfHealRetries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            retryCount++;
+            var repairPrompt =
+                $"Script C# trong <office_script> vừa chạy gặp lỗi:\n{scriptResult.ErrorMessage}\n" +
+                "Hãy sửa lại đoạn code trong <office_script>...</office_script> " +
+                "(chỉ dùng tham số vị trí, dùng số nguyên thay cho enum Wd.../Xl..., chỉ dùng biến app, doc, selection, targetRange, Highlight).";
+
+            var repairResponse = await StreamAgyTurnAsync(
+                session,
+                repairPrompt,
+                model,
+                effort,
+                onTextDelta,
+                cancellationToken);
+
+            session.Messages.Add(new ChatMessage(
+                "assistant",
+                repairResponse,
+                DateTimeOffset.UtcNow));
+            _sessionStore.SaveSession(session);
+
+            var repaired = PromptBuilder.ParseResponse(repairResponse);
+            currentResponse = repairResponse;
+            currentParsed = repaired;
+            if (string.IsNullOrWhiteSpace(repaired.ScriptCode))
+            {
+                return (false, currentResponse, currentParsed.ExplanationText);
+            }
+
+            scriptResult = await _officeAdapter.ExecuteOfficeScriptAsync(repaired.ScriptCode, pinId);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        if (scriptResult.Success)
+        {
+            return (true, currentResponse, currentParsed.ExplanationText);
+        }
+
+        var errorNotice = $"{currentParsed.ExplanationText}\n\n*(Lỗi thực thi công cụ Office: {scriptResult.ErrorMessage})*".Trim();
+        return (false, currentResponse, errorNotice);
+    }
+
+    private async Task<string> StreamAgyTurnAsync(
+        ChatSession session,
+        string prompt,
+        string model,
+        string? effort,
+        Action<string>? onTextDelta,
+        CancellationToken cancellationToken)
+    {
+        var request = new AgyRequest(
+            prompt,
+            model,
+            session.AgyConversationId,
+            UseLinkedFolder ? session.LinkedFolderPath : null,
+            _settings.TimeoutSeconds,
+            effort);
+
+        var sb = new StringBuilder();
+        var receivedDelta = false;
+        await foreach (var ev in _agyClient.StreamPromptAsync(request, cancellationToken))
+        {
+            if (!string.IsNullOrEmpty(ev.ConversationId))
+            {
+                session.AgyConversationId = ev.ConversationId;
+            }
+
+            if (!string.IsNullOrEmpty(ev.ErrorMessage))
+            {
+                throw new InvalidOperationException(ev.ErrorMessage);
+            }
+
+            if (!string.IsNullOrEmpty(ev.TextDelta))
+            {
+                if (ev.IsComplete && receivedDelta)
+                {
+                    continue;
+                }
+
+                receivedDelta = receivedDelta || !ev.IsComplete;
+                sb.Append(ev.TextDelta);
+                onTextDelta?.Invoke(ev.TextDelta);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Replaces the pinned selection in the Office host and automatically unpins on success.
+    /// </summary>
+    public async Task<bool> ApplyReplacePinnedAsync(string proposedText)
+    {
+        if (CurrentPin is null)
+        {
+            return false;
+        }
+
+        var ok = await _officeAdapter.ReplacePinnedSelectionAsync(CurrentPin.PinId, proposedText);
+        if (ok)
+        {
+            await UnpinAsync();
+        }
+
+        return ok;
+    }
+
+    public Task<bool> ApplyInsertAfterAsync(string proposedText)
+    {
+        return _officeAdapter.InsertAfterPinnedOrCursorAsync(CurrentPin?.PinId, proposedText);
+    }
+
+    public Task<bool> ClearLastHighlightAsync() => _officeAdapter.ClearLastHighlightAsync();
+
+    public Task<bool> UndoLastEditAsync() => _officeAdapter.UndoLastActionAsync();
+
+    public void StartNewSession()
+    {
+        var docPath = _officeAdapter.GetActiveDocumentPath();
+        ActiveSession = _sessionStore.CreateNewSession(docPath, _officeAdapter.AppType);
+    }
+
+    public bool SwitchToSession(string sessionId)
+    {
+        var loaded = _sessionStore.LoadSession(sessionId);
+        if (loaded is null)
+        {
+            return false;
+        }
+
+        ActiveSession = loaded;
+        return true;
+    }
+
+    public bool DeleteCurrentSession()
+    {
+        var deleted = _sessionStore.DeleteSession(ActiveSession.Id);
+        StartNewSession();
+        return deleted;
+    }
+}
