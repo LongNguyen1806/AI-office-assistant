@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="OnRibbonLoad">
+  <ribbon>
+    <tabs>
+      <tab idMso="TabHome">
+        <group id="OfficeAiChatGroup" label="Office AI">
+          <toggleButton id="BtnToggleAiPane"
+                        label="AI Assistant"
+                        size="large"
+                        getImage="GetAiIcon"
+                        getPressed="GetPanePressed"
+                        onAction="OnTogglePane"
+                        supertip="Mở hoặc đóng bảng chat AI bên phải tài liệu." />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+  <!-- CONTEXT_MENUS -->
+</customUI>

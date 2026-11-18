@@ -1,0 +1,700 @@
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+using OfficeAiChat.Adapters;
+using OfficeAiChat.AddIn.Com;
+using OfficeAiChat.AddIn.Services;
+using OfficeAiChat.Core.Agy;
+using OfficeAiChat.Core.Chat;
+using OfficeAiChat.Core.Config;
+using OfficeAiChat.Core.Prompts;
+using OfficeAiChat.Core.Sessions;
+using OfficeAiChat.UI;
+
+namespace OfficeAiChat.AddIn;
+
+/// <summary>
+/// COM-visible WinForms UserControl hosted inside Office CustomTaskPane, wrapping WebView2 UI.
+/// </summary>
+[ComVisible(true)]
+[Guid("8F1D2C3A-4B5E-4C6D-9E8F-1A2B3C4D5E6F")]
+[ProgId("OfficeAiChat.TaskPaneControl")]
+[ClassInterface(ClassInterfaceType.None)]
+[ComDefaultInterface(typeof(ITaskPaneControlCom))]
+public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    public static TaskPaneControl? LatestInstance { get; private set; }
+
+    private readonly WebView2 _webView;
+    private readonly AppSettings _settings;
+    private readonly SessionManager _sessionManager;
+    private readonly SemaphoreSlim _promptRunLock = new(1, 1);
+    private AgyCliClient? _agyClient;
+    private ChatController? _controller;
+    private CancellationTokenSource? _activePromptCts;
+    private long _activePromptSeq;
+    private bool _webViewReady;
+    private bool _webViewInitializing;
+    private string _hostAppName = "Word";
+
+    public TaskPaneControl()
+    {
+        LatestInstance = this;
+        _settings = AppSettings.Load();
+        _sessionManager = new SessionManager(maxMessagesPerSession: _settings.MaxStoredMessagesPerSession);
+        _sessionManager.ApplyRetentionPolicy(_settings.RetentionMaxDays, _settings.RetentionMaxSessions);
+
+        _webView = new WebView2 { Dock = DockStyle.Fill };
+        Controls.Add(_webView);
+        Load += OnControlLoad;
+        VisibleChanged += OnControlLoad;
+    }
+
+    public void InitializeHost(object officeApplication)
+    {
+        var adapter = OfficeAdapterFactory.Create(officeApplication, this);
+        _hostAppName = adapter.AppType.ToString();
+        _agyClient = new AgyCliClient(() => _settings.AgyExecutablePath);
+        _controller = new ChatController(_agyClient, adapter, _sessionManager, _settings);
+
+        if (_webViewReady)
+        {
+            SendInitState();
+        }
+    }
+
+    public async Task PinSelectionFromHostAsync()
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        var pin = await _controller.PinCurrentSelectionAsync();
+        if (pin is null)
+        {
+            SendToUi(new UiAlertMessage("alert", "Bạn chưa tô đen nội dung nào trong tài liệu."));
+            return;
+        }
+
+        SendToUi(new UiPinUpdatedMessage("pinUpdated", pin));
+        if (_webViewReady && !_webView.IsDisposed)
+        {
+            _webView.Focus();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            CancelActivePrompt();
+            _activePromptCts?.Dispose();
+            _activePromptCts = null;
+            _promptRunLock.Dispose();
+            if (ReferenceEquals(LatestInstance, this))
+            {
+                LatestInstance = null;
+            }
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private async void OnControlLoad(object? sender, EventArgs e)
+    {
+        if (_webViewReady || _webViewInitializing || !Visible || IsDisposed)
+        {
+            return;
+        }
+
+        _webViewInitializing = true;
+        try
+        {
+            var userDataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "OfficeAiChat",
+                "webview2");
+            Directory.CreateDirectory(userDataDir);
+
+            var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            await _webView.EnsureCoreWebView2Async(env);
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+            _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+            _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+            _webView.NavigateToString(UiAssets.LoadIndexHtml());
+            _webViewReady = true;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLogger.LogError("WebView2 init failed", ex);
+            ShowWebViewErrorFallback(ex.Message);
+        }
+        finally
+        {
+            _webViewInitializing = false;
+        }
+    }
+
+    private void ShowWebViewErrorFallback(string errorMessage)
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        _webView.Visible = false;
+        var fallback = new Label
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(16),
+            ForeColor = Color.DarkRed,
+            BackColor = Color.White,
+            Text = "Không thể khởi tạo giao diện WebView2.\n" +
+                   "Vui lòng cài đặt Microsoft Edge WebView2 Runtime và mở lại Office.\n\n" +
+                   $"Chi tiết: {errorMessage}"
+        };
+        Controls.Add(fallback);
+        fallback.BringToFront();
+    }
+
+    private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            var root = doc.RootElement;
+            var msgType = root.TryGetProperty("type", out var t) ? t.GetString() : null;
+            if (string.IsNullOrEmpty(msgType))
+            {
+                return;
+            }
+
+            await DispatchUiMessageAsync(msgType, root);
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLogger.LogError("DispatchUiMessage error", ex);
+            SendToUi(new UiAlertMessage("alert", $"Lỗi xử lý: {ex.Message}"));
+        }
+    }
+
+    private async Task DispatchUiMessageAsync(string msgType, JsonElement root)
+    {
+        switch (msgType)
+        {
+            case "ready":
+                SendInitState();
+                break;
+
+            case "pinSelection":
+                await PinSelectionFromHostAsync();
+                break;
+
+            case "unpinSelection":
+                if (_controller is not null)
+                {
+                    await _controller.UnpinAsync();
+                    SendToUi(new UiPinUpdatedMessage("pinUpdated", null));
+                }
+                break;
+
+            case "pickFolder":
+                HandlePickFolder();
+                break;
+
+            case "pickFile":
+                HandlePickFile();
+                break;
+
+            case "toggleFolderContext":
+                if (_controller is not null && root.TryGetProperty("enabled", out var en))
+                {
+                    _controller.UseLinkedFolder = en.GetBoolean();
+                }
+                break;
+
+            case "sendPrompt":
+                await HandleSendPromptAsync(root);
+                break;
+
+            case "cancelPrompt":
+                CancelActivePrompt();
+                break;
+
+            case "applyReplace":
+                await HandleApplyReplaceAsync(root);
+                break;
+
+            case "applyInsert":
+                await HandleApplyInsertAsync(root);
+                break;
+
+            case "clearHighlight":
+                if (_controller is not null)
+                {
+                    await _controller.ClearLastHighlightAsync();
+                }
+                break;
+
+            case "undoLastEdit":
+                if (_controller is not null && !await _controller.UndoLastEditAsync())
+                {
+                    SendToUi(new UiAlertMessage("alert", "Không thể hoàn tác thao tác vừa rồi."));
+                }
+                break;
+
+            case "newSession":
+                if (_controller is not null)
+                {
+                    CancelActivePrompt();
+                    await _controller.UnpinAsync();
+                    _controller.StartNewSession();
+                    SendSessionLoaded();
+                }
+                break;
+
+            case "deleteCurrentSession":
+                if (_controller is not null)
+                {
+                    CancelActivePrompt();
+                    await _controller.UnpinAsync();
+                    _controller.DeleteCurrentSession();
+                    SendSessionLoaded();
+                }
+                break;
+
+            case "listSessions":
+                SendSessionsList();
+                break;
+
+            case "switchSession":
+                await HandleSwitchSessionAsync(root);
+                break;
+
+            case "deleteSession":
+                await HandleDeleteSessionAsync(root);
+                break;
+
+            case "clearAllSessions":
+                CancelActivePrompt();
+                if (_controller is not null)
+                {
+                    await _controller.UnpinAsync();
+                }
+                _sessionManager.ClearAllSessions();
+                _controller?.StartNewSession();
+                SendSessionLoaded();
+                SendSessionsList();
+                break;
+
+            case "saveSettings":
+                HandleSaveSettings(root);
+                break;
+
+            case "selectionChanged":
+                HandleSelectionChanged(root);
+                break;
+        }
+    }
+
+    private void CancelActivePrompt()
+    {
+        Interlocked.Increment(ref _activePromptSeq);
+        try
+        {
+            _activePromptCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+    }
+
+    private async Task HandleSwitchSessionAsync(JsonElement root)
+    {
+        if (_controller is null || !root.TryGetProperty("sessionId", out var sidProp))
+        {
+            return;
+        }
+
+        var sid = sidProp.GetString();
+        if (string.IsNullOrEmpty(sid))
+        {
+            return;
+        }
+
+        CancelActivePrompt();
+        await _controller.UnpinAsync();
+        if (_controller.SwitchToSession(sid))
+        {
+            SendSessionLoaded();
+        }
+    }
+
+    private async Task HandleDeleteSessionAsync(JsonElement root)
+    {
+        if (!root.TryGetProperty("sessionId", out var delProp))
+        {
+            return;
+        }
+
+        var delId = delProp.GetString();
+        if (string.IsNullOrEmpty(delId))
+        {
+            return;
+        }
+
+        var isDeletingActive = _controller?.ActiveSession.Id == delId;
+        if (isDeletingActive)
+        {
+            CancelActivePrompt();
+            if (_controller is not null)
+            {
+                await _controller.UnpinAsync();
+            }
+        }
+
+        _sessionManager.DeleteSession(delId);
+        if (isDeletingActive && _controller is not null)
+        {
+            _controller.StartNewSession();
+            SendSessionLoaded();
+        }
+
+        SendSessionsList();
+    }
+
+    private void HandlePickFolder()
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "Chọn thư mục chứa tài liệu tham khảo cho AI",
+            UseDescriptionForTitle = true
+        };
+
+        if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+        {
+            _controller.SetLinkedFolder(dlg.SelectedPath);
+            SendToUi(new UiFolderUpdatedMessage(
+                "folderUpdated",
+                dlg.SelectedPath,
+                FolderScanner.ScanSupportedFiles(dlg.SelectedPath)));
+        }
+    }
+
+    private void HandlePickFile()
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        using var dlg = new OpenFileDialog
+        {
+            Title = "Chọn file tài liệu liên kết cho AI",
+            Filter = "Tài liệu hỗ trợ|*.docx;*.doc;*.xlsx;*.xls;*.pptx;*.ppt;*.pdf;*.txt;*.md;*.csv|Tất cả file (*.*)|*.*",
+            Multiselect = false,
+            CheckFileExists = true
+        };
+
+        if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+        {
+            _controller.SetLinkedFolder(dlg.FileName);
+            SendToUi(new UiFolderUpdatedMessage(
+                "folderUpdated",
+                dlg.FileName,
+                FolderScanner.ScanSupportedFiles(dlg.FileName)));
+        }
+    }
+
+    private async Task HandleSendPromptAsync(JsonElement root)
+    {
+        if (_controller is null)
+        {
+            SendToUi(new UiStreamErrorMessage("streamError", "Add-in chưa kết nối với tài liệu Office."));
+            return;
+        }
+
+        var prompt = root.TryGetProperty("prompt", out var p) ? p.GetString() : string.Empty;
+        var model = root.TryGetProperty("model", out var m) ? m.GetString() : _settings.DefaultModel;
+
+        var seq = Interlocked.Increment(ref _activePromptSeq);
+        try
+        {
+            _activePromptCts?.Cancel();
+        }
+        catch (ObjectDisposedException) { }
+
+        await _promptRunLock.WaitAsync();
+        try
+        {
+            if (seq != Interlocked.Read(ref _activePromptSeq) || IsDisposed)
+            {
+                return;
+            }
+
+            _activePromptCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _activePromptCts = cts;
+
+            await using var batcher = new StreamChunkBatcher(chunk =>
+            {
+                if (seq == Interlocked.Read(ref _activePromptSeq))
+                {
+                    SendToUi(new UiStreamChunkMessage("streamChunk", chunk));
+                }
+            });
+
+            try
+            {
+                var result = await _controller.SendMessageWithAutoEditAsync(
+                    prompt ?? string.Empty,
+                    model,
+                    batcher.Add,
+                    cts.Token,
+                    effort: null);
+
+                batcher.Flush();
+                if (seq != Interlocked.Read(ref _activePromptSeq))
+                {
+                    return;
+                }
+
+                if (result.AutoApplied)
+                {
+                    SendToUi(new UiPinUpdatedMessage("pinUpdated", _controller.CurrentPin));
+                }
+
+                SendToUi(new UiStreamCompleteMessage(
+                    "streamComplete",
+                    result.FullResponse,
+                    result.ExplanationText,
+                    result.AutoApplied,
+                    result.AppliedAction));
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                batcher.Flush();
+                if (seq == Interlocked.Read(ref _activePromptSeq))
+                {
+                    SendToUi(new UiStreamErrorMessage("streamError", "Đã dừng xử lý theo yêu cầu người dùng."));
+                }
+            }
+            catch (Exception ex)
+            {
+                batcher.Flush();
+                DiagnosticsLogger.LogError("SendPrompt error", ex);
+                if (seq == Interlocked.Read(ref _activePromptSeq))
+                {
+                    SendToUi(new UiStreamErrorMessage("streamError", ex.Message));
+                }
+            }
+        }
+        finally
+        {
+            _promptRunLock.Release();
+        }
+    }
+
+    private async Task HandleApplyReplaceAsync(JsonElement root)
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        var text = root.TryGetProperty("text", out var t) ? t.GetString() ?? string.Empty : string.Empty;
+        var ok = await _controller.ApplyReplacePinnedAsync(text);
+        if (!ok)
+        {
+            SendToUi(new UiAlertMessage("alert", "Chưa có vùng được ghim hoặc vùng ghim đã bị xóa khỏi tài liệu."));
+            return;
+        }
+
+        SendToUi(new UiPinUpdatedMessage("pinUpdated", null));
+    }
+
+    private async Task HandleApplyInsertAsync(JsonElement root)
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        var text = root.TryGetProperty("text", out var t) ? t.GetString() ?? string.Empty : string.Empty;
+        var ok = await _controller.ApplyInsertAfterAsync(text);
+        if (!ok)
+        {
+            SendToUi(new UiAlertMessage("alert", "Không thể chèn nội dung vào tài liệu hiện tại."));
+        }
+    }
+
+    private void HandleSaveSettings(JsonElement root)
+    {
+        if (root.TryGetProperty("agyExecutablePath", out var p) && !string.IsNullOrWhiteSpace(p.GetString()))
+        {
+            _settings.AgyExecutablePath = p.GetString()!.Trim();
+        }
+        if (root.TryGetProperty("timeoutSeconds", out var to) && to.TryGetInt32(out var secs))
+        {
+            _settings.TimeoutSeconds = Math.Clamp(secs, 10, 1800);
+        }
+        if (root.TryGetProperty("retentionMaxDays", out var rd) && rd.TryGetInt32(out var days))
+        {
+            _settings.RetentionMaxDays = Math.Clamp(days, 1, 365);
+        }
+        if (root.TryGetProperty("defaultModel", out var dm) && !string.IsNullOrWhiteSpace(dm.GetString()))
+        {
+            _settings.DefaultModel = dm.GetString()!;
+        }
+
+        _settings.DefaultEffort = string.Empty;
+        _settings.Save();
+        _sessionManager.ApplyRetentionPolicy(_settings.RetentionMaxDays, _settings.RetentionMaxSessions);
+    }
+
+    private void HandleSelectionChanged(JsonElement root)
+    {
+        if (root.TryGetProperty("defaultModel", out var dm) && !string.IsNullOrWhiteSpace(dm.GetString()))
+        {
+            _settings.DefaultModel = dm.GetString()!;
+        }
+
+        _settings.DefaultEffort = string.Empty;
+        _settings.Save();
+    }
+
+    private void SendInitState()
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        var folder = _controller.ActiveSession.LinkedFolderPath;
+        var messages = _controller.ActiveSession.Messages
+            .TakeLast(_settings.MaxUiMessages)
+            .ToList();
+
+        SendToUi(new UiInitMessage(
+            "init",
+            _hostAppName,
+            _settings,
+            folder,
+            FolderScanner.ScanSupportedFiles(folder),
+            messages,
+            _controller.CurrentPin));
+
+        _ = RefreshModelsAsync();
+    }
+
+    private async Task RefreshModelsAsync()
+    {
+        if (_agyClient is null)
+        {
+            return;
+        }
+
+        var models = await _agyClient.ListModelsAsync();
+        if (models.Count > 0)
+        {
+            SendToUi(new UiModelsUpdatedMessage("modelsUpdated", models));
+        }
+    }
+
+    private void SendSessionLoaded()
+    {
+        if (_controller is null)
+        {
+            return;
+        }
+
+        var folder = _controller.ActiveSession.LinkedFolderPath;
+        SendToUi(new UiSessionLoadedMessage(
+            "sessionLoaded",
+            folder,
+            FolderScanner.ScanSupportedFiles(folder),
+            _controller.ActiveSession.Messages.TakeLast(_settings.MaxUiMessages).ToList()));
+    }
+
+    private void SendSessionsList()
+    {
+        SendToUi(new UiSessionsListMessage(
+            "sessionsList",
+            _sessionManager.ListSessions(),
+            _controller?.ActiveSession.Id,
+            _sessionManager.GetTotalStorageBytes()));
+    }
+
+    private void SendToUi<T>(T message)
+    {
+        if (!_webViewReady || IsDisposed || _webView.IsDisposed)
+        {
+            return;
+        }
+
+        var json = JsonSerializer.Serialize(message, JsonOptions);
+        void Post()
+        {
+            if (IsDisposed || _webView.IsDisposed || _webView.CoreWebView2 is null)
+            {
+                return;
+            }
+
+            try
+            {
+                _webView.CoreWebView2.PostWebMessageAsJson(json);
+            }
+            catch
+            {
+                // Ignore WebView2 teardown races.
+            }
+        }
+
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated || IsDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                BeginInvoke((Action)Post);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+        else
+        {
+            Post();
+        }
+    }
+}
