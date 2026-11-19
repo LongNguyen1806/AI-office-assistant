@@ -300,6 +300,60 @@ public sealed class SessionManagerTests : IDisposable
         return (dbPath, brainDir, annotationPath, lockPath);
     }
 
+    [Fact]
+    public void DeleteSession_AlsoPurgesOldOrphanOfficeConversations_ButNeverUserOrRecentOnes()
+    {
+        var sessionsDir = Path.Combine(_tempDir, "sessions_orphans");
+        var agyRoot = Path.Combine(_tempDir, "mock_agy_orphans");
+        Directory.CreateDirectory(agyRoot);
+
+        var orphanOld = Guid.NewGuid().ToString("D");     // add-in conversation nobody references -> purge
+        var referenced = Guid.NewGuid().ToString("D");    // still used by a remaining session -> keep
+        var orphanRecent = Guid.NewGuid().ToString("D");  // touched 1 min ago (turn may be running) -> keep
+        var userOwn = Guid.NewGuid().ToString("D");       // user's own CLI chat -> never touched
+        var deletedSessionConv = Guid.NewGuid().ToString("D");
+
+        const string officePrompt = "Bạn là trợ lý soạn thảo và tự động hóa Microsoft Office chuyên nghiệp (tiếng Việt).";
+        var old = DateTimeOffset.UtcNow.AddHours(-3).ToString("yyyy-MM-dd HH:mm:ss.fffffffzzz");
+        var recent = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("yyyy-MM-dd HH:mm:ss.fffffffzzz");
+        var dbPath = Path.Combine(agyRoot, "conversation_summaries.db");
+        Assert.Equal(0, TestSqlite.Open(Encoding.UTF8.GetBytes(dbPath + "\0"), out var db));
+        try
+        {
+            TestSqlite.ExecSimple(db, "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '', last_modified_time DATETIME NOT NULL);");
+            TestSqlite.ExecSimple(db, "CREATE TABLE conversations_fts (conversation_id TEXT, title TEXT);");
+            TestSqlite.ExecSimple(db, "CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);");
+            foreach (var (id, preview, time) in new[]
+                     {
+                         (orphanOld, officePrompt, old), (referenced, officePrompt, old), (orphanRecent, officePrompt, recent),
+                         (userOwn, "Code review for my project", old), (deletedSessionConv, officePrompt, old)
+                     })
+            {
+                TestSqlite.ExecSimple(db, $"INSERT INTO conversation_summaries VALUES ('{id}', '', '{preview}', '{time}');");
+            }
+        }
+        finally
+        {
+            _ = TestSqlite.Close(db);
+        }
+
+        var manager = new SessionManager(sessionsDir, maxMessagesPerSession: 10, agyRootDirectories: [agyRoot]);
+        var keep = manager.CreateNewSession(@"D:\Keep.docx", OfficeAppType.Word);
+        keep.AgyConversationId = referenced;
+        manager.SaveSession(keep);
+        var toDelete = manager.CreateNewSession(@"D:\Delete.docx", OfficeAppType.Word);
+        toDelete.AgyConversationId = deletedSessionConv;
+        manager.SaveSession(toDelete);
+
+        manager.DeleteSession(toDelete.Id);
+
+        Assert.False(SummaryRowExists(dbPath, deletedSessionConv));
+        Assert.False(SummaryRowExists(dbPath, orphanOld));
+        Assert.True(SummaryRowExists(dbPath, referenced));
+        Assert.True(SummaryRowExists(dbPath, orphanRecent));
+        Assert.True(SummaryRowExists(dbPath, userOwn));
+    }
+
     private static string CreateMockSummariesDb(
         string agyRoot,
         IEnumerable<(string Id, string Title, string Preview)> rows)

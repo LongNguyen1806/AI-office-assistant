@@ -168,9 +168,19 @@ public sealed class ChatController
             }
             catch
             {
-                // Keep the same agy conversation on any failure (incl. 503 "No capacity"): the session continues
-                // exactly where it was once the user resends.
-                session.AgyConversationId = prevConversationId;
+                if (string.IsNullOrWhiteSpace(prevConversationId) && !string.IsNullOrWhiteSpace(session.AgyConversationId))
+                {
+                    // The first turn failed or was stopped after agy had already created a conversation.
+                    // Keep and persist its id so deleting this session also deletes it in agy
+                    // (otherwise it would be orphaned and still show up in `agy` resume).
+                    try { _sessionStore.SaveSession(session); } catch { }
+                }
+                else
+                {
+                    // Keep the same agy conversation on any failure (incl. 503 "No capacity").
+                    session.AgyConversationId = prevConversationId;
+                }
+
                 throw;
             }
 

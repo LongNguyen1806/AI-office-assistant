@@ -264,7 +264,118 @@ public sealed class SessionManager : ISessionStore
             TryDeleteAgyConversation(agyConversationId);
         }
 
+        PurgeOrphanOfficeConversations();
         return existed || removed > 0;
+    }
+
+    /// <summary>Conversations touched more recently than this are never treated as orphans (a turn may be running).</summary>
+    private static readonly TimeSpan OrphanMinAge = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// Deletes agy conversations that this add-in created (first prompt starts with the add-in's system prompt)
+    /// but that no saved session references any more — e.g. left behind by an older version or a stopped first turn.
+    /// User-started agy conversations never match the add-in prompt signature and are never touched.
+    /// </summary>
+    public int PurgeOrphanOfficeConversations()
+    {
+        HashSet<string> referenced;
+        using (EnterIndexLock())
+        {
+            referenced = new HashSet<string>(
+                GetSessionFiles()
+                    .Select(TryReadAgyConversationIdFromFile)
+                    .Where(id => !string.IsNullOrWhiteSpace(id))
+                    .Select(id => id!.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+        }
+
+        var purged = 0;
+        var cutoff = DateTimeOffset.UtcNow - OrphanMinAge;
+        foreach (var rootDir in _agyRootDirectories)
+        {
+            var dbPath = Path.Combine(rootDir, "conversation_summaries.db");
+            if (!File.Exists(dbPath))
+            {
+                continue;
+            }
+
+            foreach (var (id, lastModified) in ListOfficeConversations(dbPath))
+            {
+                if (referenced.Contains(id) || lastModified > cutoff)
+                {
+                    continue;
+                }
+
+                if (TryDeleteAgyConversation(id))
+                {
+                    purged++;
+                }
+            }
+        }
+
+        return purged;
+    }
+
+    private static List<(string Id, DateTimeOffset LastModified)> ListOfficeConversations(string dbPath)
+    {
+        var result = new List<(string, DateTimeOffset)>();
+        var db = IntPtr.Zero;
+        try
+        {
+            if (NativeSqlite.Open(ToUtf8Null(dbPath), out db) != NativeSqlite.SqliteOk || db == IntPtr.Zero)
+            {
+                return result;
+            }
+
+            _ = NativeSqlite.BusyTimeout(db, 5000);
+            const string sql = "SELECT conversation_id, preview, title, last_modified_time FROM conversation_summaries;";
+            if (NativeSqlite.PrepareV2(db, ToUtf8Null(sql), -1, out var stmt, IntPtr.Zero) != NativeSqlite.SqliteOk)
+            {
+                return result;
+            }
+
+            try
+            {
+                while (NativeSqlite.Step(stmt) == NativeSqlite.SqliteRow)
+                {
+                    var id = ReadColumnUtf8(stmt, 0);
+                    var preview = ReadColumnUtf8(stmt, 1);
+                    var title = ReadColumnUtf8(stmt, 2);
+                    var isOffice = preview.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase)
+                                   || title.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase);
+                    if (!isOffice || !Guid.TryParseExact(id.Trim(), "D", out _))
+                    {
+                        continue;
+                    }
+
+                    var lastModified = DateTimeOffset.TryParse(
+                        ReadColumnUtf8(stmt, 3),
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal,
+                        out var parsed)
+                        ? parsed
+                        : DateTimeOffset.MaxValue; // unknown age: treat as recent, never purge
+                    result.Add((id.Trim(), lastModified));
+                }
+            }
+            finally
+            {
+                _ = NativeSqlite.Finalize(stmt);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup only.
+        }
+        finally
+        {
+            if (db != IntPtr.Zero)
+            {
+                _ = NativeSqlite.Close(db);
+            }
+        }
+
+        return result;
     }
 
     public int ClearAllSessions()
@@ -306,6 +417,7 @@ public sealed class SessionManager : ISessionStore
             TryDeleteAgyConversation(agyId);
         }
 
+        PurgeOrphanOfficeConversations();
         return count;
     }
 

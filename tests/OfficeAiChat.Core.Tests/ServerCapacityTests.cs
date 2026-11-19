@@ -63,6 +63,29 @@ public sealed class ServerCapacityTests : IDisposable
     }
 
     [Fact]
+    public async Task FailedFirstTurn_KeepsAndPersistsTheNewAgyConversation_SoDeleteCanRemoveIt()
+    {
+        var agy = new Mock<IAgyClient>();
+        agy.Setup(x => x.StreamPromptAsync(It.IsAny<AgyRequest>(), It.IsAny<CancellationToken>()))
+            .Returns((AgyRequest _, CancellationToken _) => CreatedThenFailed("conv-created-by-agy", CapacityError));
+
+        var ctrl = new ChatController(agy.Object, _office.Object, _store);
+        Assert.Null(ctrl.ActiveSession.AgyConversationId);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ctrl.SendMessageWithAutoEditAsync("Tóm tắt"));
+
+        Assert.Equal("conv-created-by-agy", ctrl.ActiveSession.AgyConversationId);
+        Assert.Equal("conv-created-by-agy", _store.LoadSession(ctrl.ActiveSession.Id)?.AgyConversationId);
+    }
+
+    private static async IAsyncEnumerable<AgyStreamEvent> CreatedThenFailed(string convId, string error, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await Task.Yield();
+        yield return new AgyStreamEvent(null, convId, null, false);
+        yield return new AgyStreamEvent(null, null, error, true);
+    }
+
+    [Fact]
     public void Hint_ForCapacityError_SaysStoppedAndSessionKept()
     {
         var text = AgyErrorHints.Explain(CapacityError);
