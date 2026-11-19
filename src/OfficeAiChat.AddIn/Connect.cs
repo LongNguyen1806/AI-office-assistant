@@ -401,67 +401,72 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
         }
     }
 
+    /// <summary>
+    /// Renders the same badge as the chat header avatar (index.html .avatar-badge): a round pastel-blue
+    /// badge (#E2EDFF → #C6DBFF) with an ink outline (#454D7C) and an outlined 4-point sparkle (#4474DF).
+    /// Used for the ribbon button and every "Ghim vào AI Chat" context-menu item.
+    /// </summary>
     private static Bitmap RenderAiSparkleBadge(int size)
     {
         var bmp = new Bitmap(size, size);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.Clear(Color.Transparent);
 
-        var pad = size * 0.08f;
-        var rect = new RectangleF(pad, pad, size - 2 * pad, size - 2 * pad);
-        var radius = size * 0.22f;
+        var ink = Color.FromArgb(0x45, 0x4D, 0x7C);       // --stroke-ink
+        var sparkleBlue = Color.FromArgb(0x44, 0x74, 0xDF); // --btn-blue-bottom
+        var borderWidth = size * 0.06f;
+        var inset = borderWidth / 2f + size * 0.03f;
+        var circle = new RectangleF(inset, inset, size - 2 * inset, size - 2 * inset);
 
-        using (var badgePath = CreateRoundedRectPath(rect, radius))
         using (var bgBrush = new LinearGradientBrush(
-            rect,
-            Color.FromArgb(13, 148, 136), // #0D9488 Teal
-            Color.FromArgb(15, 118, 110), // #0F766E Dark Teal
-            LinearGradientMode.ForwardDiagonal))
+            circle,
+            Color.FromArgb(0xE2, 0xED, 0xFF),
+            Color.FromArgb(0xC6, 0xDB, 0xFF),
+            LinearGradientMode.Vertical))
         {
-            g.FillPath(bgBrush, badgePath);
+            g.FillEllipse(bgBrush, circle);
         }
 
-        using (var whiteBrush = new SolidBrush(Color.White))
-        using (var mainStar = CreateSparklePath(size * 0.46f, size * 0.52f, size * 0.27f, size * 0.075f))
+        // Soft inner bottom shade, like the CSS inset box-shadow on the header badge.
+        using (var shadePath = new GraphicsPath())
         {
-            g.FillPath(whiteBrush, mainStar);
+            shadePath.AddEllipse(circle);
+            using var clip = new Region(shadePath);
+            g.SetClip(clip, CombineMode.Replace);
+            using var shadeBrush = new SolidBrush(Color.FromArgb(36, ink));
+            var shadeOffset = size * 0.05f;
+            using var shadeHole = new GraphicsPath();
+            shadeHole.AddEllipse(circle.X, circle.Y - shadeOffset, circle.Width, circle.Height);
+            using var shadeRegion = new Region(shadePath);
+            shadeRegion.Exclude(shadeHole);
+            g.FillRegion(shadeBrush, shadeRegion);
+            g.ResetClip();
         }
 
-        using (var orangeBrush = new SolidBrush(Color.FromArgb(234, 88, 12))) // #EA580C Action Orange
-        using (var accentStar = CreateSparklePath(size * 0.72f, size * 0.28f, size * 0.13f, size * 0.04f))
+        using (var borderPen = new Pen(ink, borderWidth))
         {
-            g.FillPath(orangeBrush, accentStar);
+            g.DrawEllipse(borderPen, circle);
+        }
+
+        // Same path as the header SVG: M12 3 l1.9 5.8 L20 11 l-6.1 2.2 L12 19 l-1.9-5.8 L4 11 l6.1-2.2 Z (viewBox 24).
+        var iconBox = size * 0.58f;
+        var origin = new PointF((size - iconBox) / 2f, (size - iconBox) / 2f);
+        var unit = iconBox / 24f;
+        PointF P(float x, float y) => new(origin.X + x * unit, origin.Y + y * unit);
+        using (var sparkle = new GraphicsPath())
+        {
+            sparkle.AddPolygon(new[]
+            {
+                P(12f, 3f), P(13.9f, 8.8f), P(20f, 11f), P(13.9f, 13.2f),
+                P(12f, 19f), P(10.1f, 13.2f), P(4f, 11f), P(10.1f, 8.8f)
+            });
+            using var sparklePen = new Pen(sparkleBlue, 2.2f * unit) { LineJoin = LineJoin.Round };
+            g.DrawPath(sparklePen, sparkle);
         }
 
         return bmp;
-    }
-
-    private static GraphicsPath CreateRoundedRectPath(RectangleF bounds, float radius)
-    {
-        var d = radius * 2;
-        var path = new GraphicsPath();
-        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    private static GraphicsPath CreateSparklePath(float cx, float cy, float outerR, float innerR)
-    {
-        var path = new GraphicsPath();
-        var pts = new PointF[8];
-        for (var i = 0; i < 8; i++)
-        {
-            var angle = i * (Math.PI / 4.0) - Math.PI / 2.0;
-            var r = i % 2 == 0 ? outerR : innerR;
-            pts[i] = new PointF(cx + (float)(Math.Cos(angle) * r), cy + (float)(Math.Sin(angle) * r));
-        }
-
-        path.AddPolygon(pts);
-        return path;
     }
 
     [StructLayout(LayoutKind.Sequential)]
