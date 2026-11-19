@@ -1145,14 +1145,18 @@
         <input id="retentionDaysInput" type="number" min="1" max="365" />
       </div>
       <div class="form-row">
-        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-          <input id="agySandboxInput" type="checkbox" checked />
-          Chạy agy trong sandbox (khuyến nghị, hạn chế lệnh terminal)
+        <label style="display:flex; flex-direction:row; align-items:center; gap:8px; cursor:pointer;">
+          <input id="agySandboxInput" type="checkbox" checked style="width:16px; height:16px; flex:0 0 auto; margin:0; padding:0;" />
+          <span>Chạy agy trong sandbox (khuyến nghị, hạn chế lệnh terminal)</span>
         </label>
       </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
         <button id="btnCloseSettings" class="btn-secondary">Đóng</button>
         <button id="btnSaveSettings" class="btn-cta">Lưu cấu hình</button>
+      </div>
+      <div class="app-credit" style="margin-top:12px; padding-top:10px; border-top:1px dashed var(--stroke-ink); text-align:center; font-size:11px; line-height:1.5; color:var(--text-secondary);">
+        <div>Phát triển bởi <strong style="color:var(--text-heading);">LongNguyen</strong></div>
+        <div>Vicons · FPT Aptech</div>
       </div>
     </div>
   </div>
