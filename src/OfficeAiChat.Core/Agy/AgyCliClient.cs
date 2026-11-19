@@ -315,11 +315,11 @@ public sealed partial class AgyCliClient : IAgyClient
     {
         var linkedDir = ResolveLinkedDirectory(request.LinkedFolderPath);
 
-        // With rules, agy always runs in the add-in's own per-app workspace so it loads that GEMINI.md into the
-        // system prompt (never a global rule, and never a file in the user's folder). The linked folder is
-        // reachable through --add-dir only.
-        var workspaceDir = !string.IsNullOrWhiteSpace(request.Rules)
-            ? EnsureRulesWorkspace(workspaceRoot ?? GetIsolatedWorkspaceDirectory(), request.RulesProfile, request.Rules)
+        // With workspace files (rules, skills, agent), agy always runs in the add-in's own per-app workspace so it
+        // loads them from there (never a global customization, and never a file in the user's folder).
+        // The linked folder is reachable through --add-dir only.
+        var workspaceDir = request.WorkspaceFiles is { Count: > 0 }
+            ? EnsureWorkspace(workspaceRoot ?? GetIsolatedWorkspaceDirectory(), request.WorkspaceProfile, request.WorkspaceFiles)
             : linkedDir ?? workspaceRoot ?? GetIsolatedWorkspaceDirectory();
 
         var psi = new ProcessStartInfo
@@ -509,24 +509,55 @@ public sealed partial class AgyCliClient : IAgyClient
     public const string RulesFileName = "GEMINI.md";
 
     /// <summary>
-    /// Creates &lt;root&gt;/&lt;profile&gt;/GEMINI.md with the given rules and returns that folder.
-    /// The file is rewritten whenever its content differs, so an edited or stale copy is restored on the next run.
+    /// Writes the add-in's customization files (relative path → content) into &lt;root&gt;/&lt;profile&gt;/ and returns that folder.
+    /// Each file is rewritten when its content differs, so an edited or stale copy is restored on the next run, and
+    /// any other file agy would load from there (GEMINI.md, AGENTS.md, anything under .agents/) is removed.
     /// </summary>
-    public static string EnsureRulesWorkspace(string root, string? profile, string rules)
+    public static string EnsureWorkspace(string root, string? profile, IReadOnlyDictionary<string, string> files)
     {
-        var dir = Path.Combine(root, SanitizeProfile(profile));
+        var dir = Path.GetFullPath(Path.Combine(root, SanitizeProfile(profile)));
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, RulesFileName);
 
+        var wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (relativePath, content) in files)
+        {
+            var path = ResolveInside(dir, relativePath);
+            wanted.Add(path);
+            WriteIfChanged(path, content);
+        }
+
+        RemoveUnmanagedCustomizations(dir, wanted);
+        return dir;
+    }
+
+    private static string ResolveInside(string dir, string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+        {
+            throw new ArgumentException($"Workspace file path must be relative: '{relativePath}'.");
+        }
+
+        var full = Path.GetFullPath(Path.Combine(dir, relativePath));
+        if (!full.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException($"Workspace file path escapes the workspace: '{relativePath}'.");
+        }
+
+        return full;
+    }
+
+    private static void WriteIfChanged(string path, string content)
+    {
         try
         {
-            if (File.Exists(path) && string.Equals(File.ReadAllText(path, Utf8NoBom), rules, StringComparison.Ordinal))
+            if (File.Exists(path) && string.Equals(File.ReadAllText(path, Utf8NoBom), content, StringComparison.Ordinal))
             {
-                return dir;
+                return;
             }
 
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, rules, Utf8NoBom);
+            File.WriteAllText(tmp, content, Utf8NoBom);
             try
             {
                 File.Move(tmp, path, overwrite: true);
@@ -541,14 +572,48 @@ public sealed partial class AgyCliClient : IAgyClient
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Another Office window is writing the same rules at this moment; its copy is just as good.
+            // Another Office window is writing the same file at this moment; its copy is just as good.
             if (!File.Exists(path))
             {
                 throw;
             }
         }
+    }
 
-        return dir;
+    private static void RemoveUnmanagedCustomizations(string dir, HashSet<string> wanted)
+    {
+        var candidates = new List<string>();
+        foreach (var name in new[] { "GEMINI.md", "AGENTS.md" })
+        {
+            var path = Path.Combine(dir, name);
+            if (File.Exists(path))
+            {
+                candidates.Add(path);
+            }
+        }
+
+        var agentsDir = Path.Combine(dir, ".agents");
+        if (Directory.Exists(agentsDir))
+        {
+            candidates.AddRange(Directory.EnumerateFiles(agentsDir, "*", SearchOption.AllDirectories));
+        }
+
+        foreach (var path in candidates)
+        {
+            if (wanted.Contains(path) || path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best effort; retried on the next run.
+            }
+        }
     }
 
     private static string SanitizeProfile(string? profile)

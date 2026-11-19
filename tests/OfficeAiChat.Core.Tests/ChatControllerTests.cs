@@ -276,13 +276,19 @@ public sealed class ChatControllerTests : IDisposable
     }
 
     [Fact]
-    public void PromptBuilder_ExcelRules_IncludeExcelComApiAndQueryGuidance()
+    public void PromptBuilder_ExcelRulesAndSkill_IncludeExcelComApiAndQueryGuidance()
     {
-        var prompt = PromptBuilder.BuildRules(OfficeAppType.Excel);
+        var rules = PromptBuilder.BuildRules(OfficeAppType.Excel);
+        Assert.Contains("ChartObjects", rules);
+        Assert.Contains("SeriesCollection", rules);
+        Assert.Contains("<office_query>", rules);
+        Assert.Contains("excel-advanced", rules);
+        Assert.Contains("CHỐNG ẢO GIÁC", rules);
+        Assert.DoesNotContain("doc.Tables.Add", rules);
 
-        Assert.Contains("ChartObjects", prompt);
-        Assert.Contains("SeriesCollection", prompt);
-        Assert.Contains("<office_query>", prompt);
+        var prompt = PromptBuilder.BuildExcelAdvancedSkill();
+        Assert.StartsWith("---", prompt);
+        Assert.Contains("name: excel-advanced", prompt);
         Assert.Contains("xl.InspectSchema", prompt);
         Assert.Contains("xl.QuerySql", prompt);
         Assert.Contains("xl.FindFormulaErrors", prompt);

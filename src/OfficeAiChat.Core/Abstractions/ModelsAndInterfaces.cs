@@ -109,8 +109,8 @@ public sealed record AgyRequest(
     int TimeoutSeconds = 300,
     string? Effort = null,
     bool Sandbox = false,
-    string? Rules = null,
-    string? RulesProfile = null);
+    IReadOnlyDictionary<string, string>? WorkspaceFiles = null,
+    string? WorkspaceProfile = null);
 
 /// <summary>
 /// Abstraction for running agy CLI prompts asynchronously.

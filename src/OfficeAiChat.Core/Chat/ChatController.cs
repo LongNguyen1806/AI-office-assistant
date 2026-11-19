@@ -418,7 +418,7 @@ public sealed class ChatController
             _settings.TimeoutSeconds,
             effort,
             _settings.AgySandbox,
-            PromptBuilder.BuildRules(_officeAdapter.AppType),
+            PromptBuilder.BuildWorkspaceFiles(_officeAdapter.AppType),
             PromptBuilder.RulesProfile(_officeAdapter.AppType));
 
         var sb = new StringBuilder();

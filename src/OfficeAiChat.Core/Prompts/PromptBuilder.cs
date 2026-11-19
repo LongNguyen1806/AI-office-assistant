@@ -148,6 +148,55 @@ public static partial class PromptBuilder
         return sb.ToString();
     }
 
+    public const string ExcelAdvancedSkillName = "excel-advanced";
+
+    /// <summary>
+    /// Files written into the app's agy workspace (relative path → content): the always-on rules (GEMINI.md)
+    /// and, for Excel, the on-demand <c>excel-advanced</c> skill.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> BuildWorkspaceFiles(OfficeAppType appType)
+    {
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["GEMINI.md"] = BuildRules(appType)
+        };
+
+        if (appType == OfficeAppType.Excel)
+        {
+            files[$".agents/skills/{ExcelAdvancedSkillName}/SKILL.md"] = BuildExcelAdvancedSkill();
+        }
+
+        return files;
+    }
+
+    /// <summary>
+    /// Detailed reference for the add-in's fast Excel toolkit <c>xl</c>; agy loads it only when the model needs it.
+    /// </summary>
+    public static string BuildExcelAdvancedSkill()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("---");
+        sb.AppendLine($"name: {ExcelAdvancedSkillName}");
+        sb.AppendLine("description: >-");
+        sb.AppendLine("  Use this skill before writing <office_query> or <office_script> C# code for Excel that reads or analyses data,");
+        sb.AppendLine("  queries tables with SQL, audits or reconciles formulas, builds pivot tables, sorts/filters, sets up printing,");
+        sb.AppendLine("  draws or inspects charts, or reads/writes many cells through the add-in's fast `xl` toolkit.");
+        sb.AppendLine("---");
+        sb.AppendLine();
+        sb.AppendLine("# Bộ công cụ Excel `xl` của add-in Office AI");
+        sb.AppendLine();
+        sb.AppendLine("Dùng bên trong <office_query> (chỉ đọc) hoặc <office_script>. Biến `xl`, `doc`, `targetRange` có sẵn; lấy sheet bằng `dynamic sheet = doc.ActiveSheet;` hoặc `targetRange.Worksheet`.");
+        sb.AppendLine();
+        sb.AppendLine("- CHỐNG ẢO GIÁC (Database Mode): KHÔNG tự tính nhẩm hoặc đoán số liệu chưa đọc. Trong <office_query>, ưu tiên gọi `Print(xl.InspectSchema(targetRange));` để xem cấu trúc cột chuẩn hóa + `_excel_row`, sau đó dùng `Print(xl.QuerySql(\"SELECT ...\", targetRange));` hoặc `Print(xl.QuerySql(\"SELECT ...\", \"t1\", sheet1, \"t2\", sheet2));` (chỉ đọc SQLite `:memory:`, luôn chọn `_excel_row` để trích dẫn đúng hàng/ô gốc).");
+        sb.AppendLine("- Kiểm toán & đối chiếu nhanh qua `xl`: `xl.FindFormulaErrors(sheet)`, `xl.FindHardcodedInFormulaColumns(sheet)`, `xl.ReconcileTables(sheet1, sheet2, \"ma_cot_khoa\")`.");
+        sb.AppendLine("- Tổng hợp & in ấn qua `xl`: `xl.GetOrCreateSheet(\"TenSheet\", true)`, `xl.CreatePivotTable(srcRange, destCell, new[]{\"Nhom\"}, null, new[]{\"GiaTri\"})`, `xl.SortRange(range, colIdx, ascending, hasHeader)`, `xl.FilterRange(range, colIdx, \">0\")`, `xl.SetupPrintPage(sheet, true, 1, 0, \"$1:$1\")`.");
+        sb.AppendLine("- Biểu đồ nâng cao qua `xl`: `var ch = xl.CreateChart(sheet, 75, 240, 20, 480, 320, \"Tiêu đề\");`, `xl.AddSeries(ch, \"CK38\", xRng, yRng, false);`, `xl.ConfigureAxis(ch, true, false, true, 0, 30, 5, false, \"Độ sâu (m)\");`, `Print(xl.InspectChart(ch));` để tự kiểm chứng thông số sau khi vẽ.");
+        sb.AppendLine("- Đọc/ghi mảng 2D tốc độ cao qua `xl`: `xl.ReadValues(range)`, `xl.ReadFormulas(range)`, `xl.WriteValues(topLeftCell, data2D)`, `xl.WriteFormulas(topLeftCell, formulas2D, true)`, `xl.SetFormula2(cell, \"=UNIQUE(...)\")`, `xl.LastUsedRow(sheet, col)`, `xl.ColName(colIndex)`.");
+        sb.AppendLine();
+        sb.AppendLine("Kiểm chứng: sau khi ghi hoặc vẽ, dùng <office_query> với `Print(xl.ReadValues(...))` hoặc `Print(xl.InspectChart(ch))` để xác nhận kết quả.");
+        return sb.ToString();
+    }
+
     /// <summary>Folder name of the app's agy workspace (holds its GEMINI.md).</summary>
     public static string RulesProfile(OfficeAppType appType) => appType switch
     {
@@ -180,11 +229,7 @@ public static partial class PromptBuilder
         {
             case OfficeAppType.Excel:
                 sb.AppendLine("- Ngữ cảnh COM Excel: app = Excel.Application, doc = ActiveWorkbook, targetRange = Range đã ghim (hoặc Selection/UsedRange), và bộ công cụ `xl` tốc độ cao. Lấy sheet bằng `dynamic sheet = doc.ActiveSheet;` hoặc `targetRange.Worksheet`.");
-                sb.AppendLine("  * CHỐNG ẢO GIÁC (Database Mode): KHÔNG tự tính nhẩm hoặc đoán số liệu chưa đọc. Trong <office_query>, ưu tiên gọi `Print(xl.InspectSchema(targetRange));` để xem cấu trúc cột chuẩn hóa + `_excel_row`, sau đó dùng `Print(xl.QuerySql(\"SELECT ...\", targetRange));` hoặc `Print(xl.QuerySql(\"SELECT ...\", \"t1\", sheet1, \"t2\", sheet2));` (chỉ đọc SQLite `:memory:`, luôn chọn `_excel_row` để trích dẫn đúng hàng/ô gốc).");
-                sb.AppendLine("  * Kiểm toán & đối chiếu nhanh qua `xl`: `xl.FindFormulaErrors(sheet)`, `xl.FindHardcodedInFormulaColumns(sheet)`, `xl.ReconcileTables(sheet1, sheet2, \"ma_cot_khoa\")`.");
-                sb.AppendLine("  * Tổng hợp & in ấn qua `xl`: `xl.GetOrCreateSheet(\"TenSheet\", true)`, `xl.CreatePivotTable(srcRange, destCell, new[]{\"Nhom\"}, null, new[]{\"GiaTri\"})`, `xl.SortRange(range, colIdx, ascending, hasHeader)`, `xl.FilterRange(range, colIdx, \">0\")`, `xl.SetupPrintPage(sheet, true, 1, 0, \"$1:$1\")`.");
-                sb.AppendLine("  * Biểu đồ nâng cao qua `xl`: `var ch = xl.CreateChart(sheet, 75, 240, 20, 480, 320, \"Tiêu đề\");`, `xl.AddSeries(ch, \"CK38\", xRng, yRng, false);`, `xl.ConfigureAxis(ch, true, false, true, 0, 30, 5, false, \"Độ sâu (m)\");`, `Print(xl.InspectChart(ch));` để tự kiểm chứng thông số sau khi vẽ.");
-                sb.AppendLine("  * Đọc/ghi mảng 2D tốc độ cao qua `xl`: `xl.ReadValues(range)`, `xl.ReadFormulas(range)`, `xl.WriteValues(topLeftCell, data2D)`, `xl.WriteFormulas(topLeftCell, formulas2D, true)`, `xl.SetFormula2(cell, \"=UNIQUE(...)\")`, `xl.LastUsedRow(sheet, col)`, `xl.ColName(colIndex)`.");
+                sb.AppendLine("  * CHỐNG ẢO GIÁC: KHÔNG tự tính nhẩm hoặc đoán số liệu chưa đọc — luôn đọc bằng <office_query> trước. Bộ công cụ `xl` tốc độ cao (InspectSchema, QuerySql SQLite chỉ đọc, FindFormulaErrors, ReconcileTables, CreatePivotTable, SortRange, FilterRange, SetupPrintPage, CreateChart/AddSeries/ConfigureAxis/InspectChart, ReadValues/WriteValues/WriteFormulas/SetFormula2, LastUsedRow, ColName): cú pháp và cách dùng nằm trong skill `excel-advanced` — đọc skill đó trước khi dùng các hàm `xl` này.");
                 sb.AppendLine("  * Đọc/ghi ô & công thức (dùng ngoặc vuông `[]`): `sheet.Range[\"K9:K59\"]`, `sheet.Cells[r, c]`, `doc.Worksheets[\"TênSheet\"]`; `.Value2` (giá trị), `.Text` (hiển thị), `.Formula` / `.Formula2`, `.NumberFormat = \"#,##0.00\"`.");
                 sb.AppendLine("  * Định dạng ô/bảng: `.Font.Bold = true`, `.Font.Size = 12`, `.Font.Color = bgr`, `.Interior.Color = bgr` (BGR: r + (g << 8) + (b << 16)), `.HorizontalAlignment = -4108` (-4131=Trái, -4108=Giữa, -4152=Phải), `.Borders.LineStyle = 1`, `.Columns.AutoFit()`.");
                 sb.AppendLine("  * Biểu đồ (dùng NGOẶC TRÒN `()`): `dynamic charts = sheet.ChartObjects();` (`charts.Count`), `dynamic ch = sheet.ChartObjects(i).Chart;`, `dynamic sc = ch.SeriesCollection();`, `dynamic ser = ch.SeriesCollection(j);` đọc/sửa `ser.Name`, `ser.Formula`, `ser.Values`, `ser.XValues` hoặc `sc.NewSeries()`.");
