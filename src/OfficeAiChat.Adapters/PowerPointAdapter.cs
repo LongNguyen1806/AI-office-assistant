@@ -16,7 +16,13 @@ public sealed class PowerPointAdapter : IOfficeAdapter
     private readonly dynamic _pptApp;
     private readonly Control _uiDispatcher;
     private readonly Dictionary<string, (int SlideId, string ShapeName, int Start, int Length)> _pins = new();
-    private readonly Stack<(int SlideId, string ShapeName, string PrevText)> _undoStack = new();
+    /// <summary>
+    /// Undo entry. Native = an AI script, undone with PowerPoint's own Undo (keeps all formatting);
+    /// otherwise a text edit, undone by restoring only the edited character span.
+    /// </summary>
+    private sealed record PptUndo(bool Native, int SlideId, string ShapeName, int Start, int Length, string PrevText);
+
+    private readonly Stack<PptUndo> _undoStack = new();
     private (int SlideId, string ShapeName, int Start, int Length)? _lastHighlighted;
 
     private readonly object? _boundWindow;
@@ -224,14 +230,13 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
                 dynamic slide = Pres().Slides.FindBySlideID(target.SlideId);
                 dynamic shape = slide.Shapes[target.ShapeName];
-                string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
-                _undoStack.Push((target.SlideId, target.ShapeName, prevText));
-
                 try { _pptApp.StartNewUndoEntry(); } catch { }
 
                 var written = NormalizeForPowerPointWrite(newText);
                 dynamic range = shape.TextFrame.TextRange.Characters(target.Start, target.Length);
+                string prevSpan = Convert.ToString((object?)range.Text) ?? string.Empty;
                 range.Text = written;
+                _undoStack.Push(new PptUndo(false, target.SlideId, target.ShapeName, target.Start, written.Length, prevSpan));
 
                 TryHighlightTextRange(shape.TextFrame2.TextRange.Characters(target.Start, written.Length));
                 _lastHighlighted = (target.SlideId, target.ShapeName, target.Start, written.Length);
@@ -266,10 +271,9 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 {
                     dynamic slide = Pres().Slides.FindBySlideID(target.SlideId);
                     dynamic shape = slide.Shapes[target.ShapeName];
-                    string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
-                    _undoStack.Push((target.SlideId, target.ShapeName, prevText));
-
+                    int prevLength = (int)shape.TextFrame.TextRange.Length;
                     shape.TextFrame.TextRange.InsertAfter(formatted);
+                    _undoStack.Push(new PptUndo(false, target.SlideId, target.ShapeName, prevLength + 1, formatted.Length, string.Empty));
                     return true;
                 }
 
@@ -277,6 +281,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 int selType = (int)sel.Type;
                 if (selType == 3 /* ppSelectionText */)
                 {
+                    PptUndo? undo = null;
                     try
                     {
                         if ((int)sel.ShapeRange.Count >= 1)
@@ -284,16 +289,21 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                             dynamic shape = sel.ShapeRange[1];
                             int slideId = (int)Win().View.Slide.SlideID;
                             string shapeName = Convert.ToString((object?)shape.Name) ?? string.Empty;
-                            string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
+                            int insertAt = (int)sel.TextRange.Start + (int)sel.TextRange.Length;
                             if (!string.IsNullOrEmpty(shapeName))
                             {
-                                _undoStack.Push((slideId, shapeName, prevText));
+                                undo = new PptUndo(false, slideId, shapeName, insertAt, formatted.Length, string.Empty);
                             }
                         }
                     }
                     catch { }
 
                     sel.TextRange.InsertAfter(formatted);
+                    if (undo is not null)
+                    {
+                        _undoStack.Push(undo);
+                    }
+
                     return true;
                 }
 
@@ -304,13 +314,13 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                     dynamic shape = sel.ShapeRange[1];
                     int slideId = (int)Win().View.Slide.SlideID;
                     string shapeName = Convert.ToString((object?)shape.Name) ?? string.Empty;
-                    string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
+                    int prevLength = (int)shape.TextFrame.TextRange.Length;
+                    shape.TextFrame.TextRange.InsertAfter(formatted);
                     if (!string.IsNullOrEmpty(shapeName))
                     {
-                        _undoStack.Push((slideId, shapeName, prevText));
+                        _undoStack.Push(new PptUndo(false, slideId, shapeName, prevLength + 1, formatted.Length, string.Empty));
                     }
 
-                    shape.TextFrame.TextRange.InsertAfter(formatted);
                     return true;
                 }
 
@@ -350,9 +360,15 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
                 ClearLastHighlightInternal();
                 var snap = _undoStack.Pop();
+                if (snap.Native)
+                {
+                    return RunNativeUndo();
+                }
+
                 dynamic slide = Pres().Slides.FindBySlideID(snap.SlideId);
                 dynamic shape = slide.Shapes[snap.ShapeName];
-                shape.TextFrame.TextRange.Text = snap.PrevText;
+                try { _pptApp.StartNewUndoEntry(); } catch { }
+                shape.TextFrame.TextRange.Characters(snap.Start, snap.Length).Text = snap.PrevText;
                 return true;
             }
             catch
@@ -377,12 +393,14 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 return new ScriptExecutionResult(false, "Chưa có bài trình chiếu PowerPoint nào đang mở.");
             }
 
+            string? fingerprintBefore = null;
             try
             {
                 ClearLastHighlightInternal();
                 try { _pptApp.StartNewUndoEntry(); } catch { }
 
                 dynamic pres = Pres();
+                fingerprintBefore = ComputeFingerprint(pres);
                 dynamic? targetRange = null;
 
                 if (!string.IsNullOrEmpty(pinId) && _pins.TryGetValue(pinId, out var target))
@@ -426,6 +444,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 };
 
                 var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals);
+                _undoStack.Push(new PptUndo(true, 0, string.Empty, 0, 0, string.Empty));
 
                 if (!string.IsNullOrEmpty(pinId))
                 {
@@ -437,6 +456,17 @@ public sealed class PowerPointAdapter : IOfficeAdapter
             }
             catch (Exception ex)
             {
+                // Roll back a half-applied script, but only if it actually changed something -
+                // otherwise PowerPoint's Undo would revert the user's own previous action.
+                try
+                {
+                    if (fingerprintBefore is not null && ComputeFingerprint(Pres()) != fingerprintBefore)
+                    {
+                        RunNativeUndo();
+                    }
+                }
+                catch { }
+
                 var inner = ex.InnerException ?? ex;
                 return new ScriptExecutionResult(false, $"{inner.GetType().Name}: {inner.Message}");
             }
@@ -511,6 +541,60 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 return new ScriptExecutionResult(false, $"{inner.GetType().Name}: {inner.Message}");
             }
         }));
+    }
+
+    /// <summary>Runs PowerPoint's own Undo in this pane's window (restores formatting, shapes, everything).</summary>
+    private bool RunNativeUndo()
+    {
+        try
+        {
+            Win().Activate();
+            _pptApp.CommandBars.ExecuteMso("Undo");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Cheap structural fingerprint (slides, shapes, geometry, text) used to detect partial changes.</summary>
+    private static string ComputeFingerprint(dynamic pres)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            int slideCount = (int)pres.Slides.Count;
+            sb.Append(slideCount).Append('|');
+            for (var i = 1; i <= slideCount; i++)
+            {
+                dynamic slide = pres.Slides[i];
+                int shapeCount = (int)slide.Shapes.Count;
+                sb.Append((int)slide.SlideID).Append(':').Append(shapeCount).Append(';');
+                for (var j = 1; j <= shapeCount; j++)
+                {
+                    dynamic shape = slide.Shapes[j];
+                    sb.Append(Convert.ToString((object?)shape.Name)).Append(',')
+                      .Append(Convert.ToString((object?)shape.Left)).Append(',')
+                      .Append(Convert.ToString((object?)shape.Top)).Append(',')
+                      .Append(Convert.ToString((object?)shape.Width)).Append(',')
+                      .Append(Convert.ToString((object?)shape.Height)).Append(',');
+                    try
+                    {
+                        if ((int)shape.HasTextFrame != 0)
+                        {
+                            sb.Append(Convert.ToString((object?)shape.TextFrame.TextRange.Text));
+                        }
+                    }
+                    catch { }
+
+                    sb.Append(';');
+                }
+            }
+        }
+        catch { }
+
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
     private static void TryHighlightTextRange(dynamic textRange2)

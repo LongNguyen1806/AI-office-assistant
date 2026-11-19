@@ -132,14 +132,14 @@ public interface IRibbonControl
 }
 
 [ComVisible(true)]
-[Guid("11111111-2222-3333-4444-555555555555")]
+[Guid("3969CBE7-85C3-4E93-B012-0D624B511B49")]
 [InterfaceType(ComInterfaceType.InterfaceIsDual)]
 public interface ITaskPaneControlCom
 {
 }
 
 [ComVisible(true)]
-[Guid("9B8A7C6D-5E4F-3A2B-1C0D-E1F2A3B4C5D6")]
+[Guid("C755A07D-4834-42C2-B7DA-B905300594EB")]
 [InterfaceType(ComInterfaceType.InterfaceIsDual)]
 public interface IConnectCallbacks
 {

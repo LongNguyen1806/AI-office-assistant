@@ -55,41 +55,9 @@ public sealed class AgyCliClient : IAgyClient
         {
             var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
 
-            string? stdinCancelReason = null;
-            try
-            {
-                if (!string.IsNullOrEmpty(request.Prompt))
-                {
-                    await process.StandardInput.WriteAsync(request.Prompt.AsMemory(), timeoutCts.Token);
-                    await process.StandardInput.FlushAsync(timeoutCts.Token);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                TryKillProcess(process);
-                stdinCancelReason = BuildCancelReason(cancellationToken, request.TimeoutSeconds);
-            }
-            catch (IOException)
-            {
-                // Process exited early before reading stdin; let stdout/stderr reporting surface the real CLI error.
-            }
-            finally
-            {
-                try
-                {
-                    process.StandardInput.Close();
-                }
-                catch
-                {
-                    // Stream already closed or disposed.
-                }
-            }
-
-            if (stdinCancelReason is not null)
-            {
-                yield return new AgyStreamEvent(null, null, stdinCancelReason, true);
-                yield break;
-            }
+            // Write the prompt concurrently with reading stdout: if agy starts streaming output before it has
+            // consumed a large prompt, a sequential write-then-read would deadlock on full pipe buffers.
+            var stdinTask = WritePromptAsync(process, request.Prompt, timeoutCts.Token);
 
             var streamedAnyDelta = false;
             var receivedAnyOutput = false;
@@ -161,6 +129,7 @@ public sealed class AgyCliClient : IAgyClient
                 yield break;
             }
 
+            await stdinTask;
             await process.WaitForExitAsync(CancellationToken.None);
             var stderr = await stderrTask;
 
@@ -307,6 +276,38 @@ public sealed class AgyCliClient : IAgyClient
         {
             TryKillProcess(process);
             return [];
+        }
+    }
+
+    /// <summary>Writes the prompt to stdin and closes it; never throws (errors surface via stdout/stderr/exit code).</summary>
+    private static async Task WritePromptAsync(Process process, string? prompt, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(prompt))
+            {
+                await process.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken);
+                await process.StandardInput.FlushAsync(cancellationToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            TryKillProcess(process);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // Process exited early or was killed; the read loop reports the real outcome.
+        }
+        finally
+        {
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch
+            {
+                // Stream already closed or disposed.
+            }
         }
     }
 

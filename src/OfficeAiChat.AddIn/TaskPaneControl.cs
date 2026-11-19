@@ -22,7 +22,7 @@ namespace OfficeAiChat.AddIn;
 /// COM-visible WinForms UserControl hosted inside Office CustomTaskPane, wrapping WebView2 UI.
 /// </summary>
 [ComVisible(true)]
-[Guid("8F1D2C3A-4B5E-4C6D-9E8F-1A2B3C4D5E6F")]
+[Guid("45F9E94E-062B-4167-9936-9D6CE8476D14")]
 [ProgId("OfficeAiChat.TaskPaneControl")]
 [ClassInterface(ClassInterfaceType.None)]
 [ComDefaultInterface(typeof(ITaskPaneControlCom))]
@@ -35,6 +35,24 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
     };
 
     public static TaskPaneControl? LatestInstance { get; private set; }
+
+    private static readonly object SettingsGate = new();
+    private static AppSettings? _sharedSettings;
+
+    /// <summary>One settings instance per Office process, shared by every pane, so panes never overwrite each other.</summary>
+    private static AppSettings SharedSettings
+    {
+        get
+        {
+            lock (SettingsGate)
+            {
+                return _sharedSettings ??= AppSettings.Load();
+            }
+        }
+    }
+
+    /// <summary>Raised when the pane is shown or hidden (incl. the pane's own × button) so the ribbon toggle can refresh.</summary>
+    public event EventHandler? PaneVisibilityChanged;
 
     private readonly WebView2 _webView;
     private readonly AppSettings _settings;
@@ -51,7 +69,7 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
     public TaskPaneControl()
     {
         LatestInstance = this;
-        _settings = AppSettings.Load();
+        _settings = SharedSettings;
         _sessionManager = new SessionManager(maxMessagesPerSession: _settings.MaxStoredMessagesPerSession);
         _sessionManager.ApplyRetentionPolicy(_settings.RetentionMaxDays, _settings.RetentionMaxSessions);
 
@@ -59,6 +77,7 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
         Controls.Add(_webView);
         Load += OnControlLoad;
         VisibleChanged += OnControlLoad;
+        VisibleChanged += (_, _) => PaneVisibilityChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <param name="hostWindow">The Office document window this pane is docked in; the chat works only on its document.</param>
@@ -242,14 +261,6 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
 
             case "cancelPrompt":
                 CancelActivePrompt();
-                break;
-
-            case "applyReplace":
-                await HandleApplyReplaceAsync(root);
-                break;
-
-            case "applyInsert":
-                await HandleApplyInsertAsync(root);
                 break;
 
             case "clearHighlight":
@@ -524,76 +535,54 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
         }
     }
 
-    private async Task HandleApplyReplaceAsync(JsonElement root)
-    {
-        if (_controller is null)
-        {
-            return;
-        }
-
-        var text = root.TryGetProperty("text", out var t) ? t.GetString() ?? string.Empty : string.Empty;
-        var ok = await _controller.ApplyReplacePinnedAsync(text);
-        if (!ok)
-        {
-            SendToUi(new UiAlertMessage("alert", "Chưa có vùng được ghim hoặc vùng ghim đã bị xóa khỏi tài liệu."));
-            return;
-        }
-
-        SendToUi(new UiPinUpdatedMessage("pinUpdated", null));
-    }
-
-    private async Task HandleApplyInsertAsync(JsonElement root)
-    {
-        if (_controller is null)
-        {
-            return;
-        }
-
-        var text = root.TryGetProperty("text", out var t) ? t.GetString() ?? string.Empty : string.Empty;
-        var ok = await _controller.ApplyInsertAfterAsync(text);
-        if (!ok)
-        {
-            SendToUi(new UiAlertMessage("alert", "Không thể chèn nội dung vào tài liệu hiện tại."));
-        }
-    }
-
     private void HandleSaveSettings(JsonElement root)
     {
-        if (root.TryGetProperty("agyExecutablePath", out var p) && !string.IsNullOrWhiteSpace(p.GetString()))
+        string? agyPath = root.TryGetProperty("agyExecutablePath", out var p) && !string.IsNullOrWhiteSpace(p.GetString())
+            ? p.GetString()!.Trim()
+            : null;
+        int? timeout = root.TryGetProperty("timeoutSeconds", out var to) && to.TryGetInt32(out var secs)
+            ? Math.Clamp(secs, 10, 1800)
+            : null;
+        int? retentionDays = root.TryGetProperty("retentionMaxDays", out var rd) && rd.TryGetInt32(out var days)
+            ? Math.Clamp(days, 1, 365)
+            : null;
+        string? model = root.TryGetProperty("defaultModel", out var dm) && !string.IsNullOrWhiteSpace(dm.GetString())
+            ? dm.GetString()!
+            : null;
+        bool? sandbox = root.TryGetProperty("agySandbox", out var sb) && sb.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? sb.GetBoolean()
+            : null;
+
+        lock (SettingsGate)
         {
-            _settings.AgyExecutablePath = p.GetString()!.Trim();
-        }
-        if (root.TryGetProperty("timeoutSeconds", out var to) && to.TryGetInt32(out var secs))
-        {
-            _settings.TimeoutSeconds = Math.Clamp(secs, 10, 1800);
-        }
-        if (root.TryGetProperty("retentionMaxDays", out var rd) && rd.TryGetInt32(out var days))
-        {
-            _settings.RetentionMaxDays = Math.Clamp(days, 1, 365);
-        }
-        if (root.TryGetProperty("defaultModel", out var dm) && !string.IsNullOrWhiteSpace(dm.GetString()))
-        {
-            _settings.DefaultModel = dm.GetString()!;
-        }
-        if (root.TryGetProperty("agySandbox", out var sb) && sb.ValueKind is JsonValueKind.True or JsonValueKind.False)
-        {
-            _settings.AgySandbox = sb.GetBoolean();
+            _settings.UpdateAndSave(s =>
+            {
+                if (agyPath is not null) s.AgyExecutablePath = agyPath;
+                if (timeout is not null) s.TimeoutSeconds = timeout.Value;
+                if (retentionDays is not null) s.RetentionMaxDays = retentionDays.Value;
+                if (model is not null) s.DefaultModel = model;
+                if (sandbox is not null) s.AgySandbox = sandbox.Value;
+                s.DefaultEffort = string.Empty;
+            });
         }
 
-        _settings.DefaultEffort = string.Empty;
-        _settings.Save();
         _sessionManager.ApplyRetentionPolicy(_settings.RetentionMaxDays, _settings.RetentionMaxSessions);
     }
 
     private void HandleSelectionChanged(JsonElement root)
     {
-        if (root.TryGetProperty("defaultModel", out var dm) && !string.IsNullOrWhiteSpace(dm.GetString()))
-        {
-            _settings.DefaultModel = dm.GetString()!;
-        }
+        string? model = root.TryGetProperty("defaultModel", out var dm) && !string.IsNullOrWhiteSpace(dm.GetString())
+            ? dm.GetString()!
+            : null;
 
-        _settings.DefaultEffort = string.Empty;
-        _settings.Save();
+        lock (SettingsGate)
+        {
+            _settings.UpdateAndSave(s =>
+            {
+                if (model is not null) s.DefaultModel = model;
+                s.DefaultEffort = string.Empty;
+            });
+        }
     }
 
     private void SendInitState()

@@ -3,10 +3,14 @@
 #define MyAppName "Office AI Assistant"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "OfficeAiChat"
-#define ConnectClsid "{{7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D}"
-#define PaneClsid "{{8F1D2C3A-4B5E-4C6D-9E8F-1A2B3C4D5E6F}"
+#define ConnectClsid "{{E7B452E6-B2C7-4F43-85ED-ED5A72FCF3A3}"
+#define PaneClsid "{{45F9E94E-062B-4167-9936-9D6CE8476D14}"
+; CLSIDs of versions before 1.0 (placeholder GUIDs) - removed on install/upgrade.
+#define LegacyConnectClsid "{{7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D}"
+#define LegacyPaneClsid "{{8F1D2C3A-4B5E-4C6D-9E8F-1A2B3C4D5E6F}"
 
 [Setup]
+; AppId intentionally keeps the original value so upgrades replace the existing install.
 AppId={{7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -31,6 +35,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "..\artifacts\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
+; Remove registrations left by older builds that used placeholder CLSIDs
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#LegacyConnectClsid}"; ValueType: none; Flags: deletekey
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#LegacyPaneClsid}"; ValueType: none; Flags: deletekey
+
 ; ProgIDs and CLSIDs for Native .NET COM Hosting (HKCU)
 Root: HKCU; Subkey: "Software\Classes\OfficeAiChat.Connect"; ValueType: string; ValueData: "Office AI Assistant Add-in"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\OfficeAiChat.Connect\CLSID"; ValueType: string; ValueData: "{#ConnectClsid}"; Flags: uninsdeletekey

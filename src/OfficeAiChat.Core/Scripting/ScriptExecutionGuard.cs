@@ -58,4 +58,31 @@ public sealed class ScriptExecutionGuard
             _depth--;
         }
     }
+
+    /// <summary>
+    /// Runtime check injected around every value written to / passed into an Office COM object, so a formula
+    /// assembled at run time (e.g. "=WEB" + "SERVICE(...)") is caught before Office ever sees it.
+    /// </summary>
+    public T Check<T>(T value)
+    {
+        CheckValue(value, 0);
+        return value;
+    }
+
+    private static void CheckValue(object? value, int depth)
+    {
+        switch (value)
+        {
+            case string text when OfficeScriptSecurityValidator.ContainsDangerousFormula(text):
+                throw new InvalidOperationException(
+                    "Giá trị chứa công thức/field truy cập bên ngoài tài liệu (WEBSERVICE, IMAGE, RTD, CALL, DDE, INCLUDETEXT...) bị chặn vì lý do an toàn.");
+            case Array array when depth == 0:
+                foreach (var item in array)
+                {
+                    CheckValue(item, depth + 1);
+                }
+
+                break;
+        }
+    }
 }

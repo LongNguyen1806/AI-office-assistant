@@ -14,8 +14,8 @@ $comhostPath = (Resolve-Path $newestDll).Path
 
 Write-Host "Registering COM host (HKCU): $comhostPath"
 
-$connectClsid = '{7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D}'
-$paneClsid = '{8F1D2C3A-4B5E-4C6D-9E8F-1A2B3C4D5E6F}'
+$connectClsid = '{E7B452E6-B2C7-4F43-85ED-ED5A72FCF3A3}'
+$paneClsid = '{45F9E94E-062B-4167-9936-9D6CE8476D14}'
 
 function Register-ComClass {
     param(

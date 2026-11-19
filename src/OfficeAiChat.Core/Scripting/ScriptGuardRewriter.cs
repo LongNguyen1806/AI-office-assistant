@@ -135,7 +135,7 @@ public sealed class ScriptGuardRewriter : CSharpSyntaxRewriter
             .WithTrailingTrivia(body.GetTrailingTrivia());
     }
 
-    private static BlockSyntax WrapDepth(BlockSyntax body)
+    internal static BlockSyntax WrapDepth(BlockSyntax body)
     {
         var tryStatement = SyntaxFactory.TryStatement(
                 SyntaxFactory.Token(SyntaxKind.TryKeyword).WithTrailingTrivia(SyntaxFactory.Space),

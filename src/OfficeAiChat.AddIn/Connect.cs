@@ -11,7 +11,7 @@ namespace OfficeAiChat.AddIn;
 /// COM Add-in entrypoint registered for Microsoft Office (Word, Excel, PowerPoint).
 /// </summary>
 [ComVisible(true)]
-[Guid("7A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D")]
+[Guid("E7B452E6-B2C7-4F43-85ED-ED5A72FCF3A3")]
 [ProgId("OfficeAiChat.Connect")]
 [ClassInterface(ClassInterfaceType.None)]
 [ComDefaultInterface(typeof(IConnectCallbacks))]
@@ -159,6 +159,20 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
 
     public void OnTogglePane(IRibbonControl control, bool isPressed)
     {
+        // If the toggle still looked "pressed" although the pane was already closed (×), the click means "open".
+        var current = FindEntry(ResolveWindow(control));
+        if (!isPressed && current is not null)
+        {
+            try
+            {
+                if (!current.Pane.Visible)
+                {
+                    isPressed = true;
+                }
+            }
+            catch { }
+        }
+
         var entry = EnsureTaskPaneCreated(ResolveWindow(control), visible: isPressed);
         if (entry is not null)
         {
@@ -369,6 +383,12 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
             if (entry.Control is not null && _application is not null)
             {
                 entry.Control.InitializeHost(_application, window);
+
+                // Keep the ribbon toggle in sync when the user closes the pane with its own × button.
+                entry.Control.PaneVisibilityChanged += (_, _) =>
+                {
+                    try { _ribbonUi?.InvalidateControl("BtnToggleAiPane"); } catch { }
+                };
             }
 
             pane.Visible = visible;

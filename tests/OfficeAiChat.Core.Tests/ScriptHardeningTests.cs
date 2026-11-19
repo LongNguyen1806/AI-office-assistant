@@ -24,6 +24,42 @@ public sealed class TestScriptGlobals
     public ScriptExecutionGuard __ai_guard { get; } = new();
 }
 
+/// <summary>Stand-in for a COM Range: records every Formula/Value2 write that actually reaches it.</summary>
+public sealed class RecordingComTarget : DynamicObject
+{
+    private readonly Dictionary<string, object?> _values = new();
+
+    public List<object?> Writes { get; } = [];
+
+    public override bool TrySetMember(SetMemberBinder binder, object? value)
+    {
+        Writes.Add(value);
+        _values[binder.Name] = value;
+        return true;
+    }
+
+    public override bool TryGetMember(GetMemberBinder binder, out object? result)
+    {
+        _values.TryGetValue(binder.Name, out result);
+        return true;
+    }
+}
+
+/// <summary>Stand-in for a Word Document whose Fields.Add records the field code.</summary>
+public sealed class RecordingDoc(RecordingComTarget sink)
+{
+    public RecordingFields Fields { get; } = new(sink);
+}
+
+public sealed class RecordingFields(RecordingComTarget sink)
+{
+    public object Add(object range, int type, string text, bool preserve)
+    {
+        sink.Writes.Add(text);
+        return text;
+    }
+}
+
 public sealed class ScriptHardeningTests
 {
     private static readonly ScriptOptions Options = ScriptOptions.Default
@@ -180,6 +216,67 @@ public sealed class ScriptHardeningTests
 
         Assert.Equal(["117"], output);
         Assert.Equal(code.Split('\n').Length, rewritten.Split('\n').Length);
+    }
+
+    [Theory]
+    [InlineData("var f = \"=WEB\" + \"SERVICE(\\\"http://evil/\\\")\"; targetRange.Formula = f;")]
+    [InlineData("targetRange.Formula = \"=WEB\"; targetRange.Formula += \"SERVICE(1)\";")]
+    [InlineData("var code = string.Concat(\"INCLUDE\", \"TEXT x\"); doc.Fields.Add(targetRange, -1, code, false);")]
+    [InlineData("var data = new object[1, 1]; data[0, 0] = \"=IM\" + \"AGE(\\\"http://x\\\")\"; targetRange.Value2 = data;")]
+    public async Task RuntimeGuard_FormulaAssembledAtRuntime_IsBlockedBeforeReachingCom(string code)
+    {
+        var target = new RecordingComTarget();
+        var globals = new TestScriptGlobals { targetRange = target, doc = new RecordingDoc(target) };
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => RunFullyGuarded(code, globals));
+
+        Assert.Contains("bị chặn", ex.Message);
+        Assert.DoesNotContain(target.Writes, w =>
+            w is string s && OfficeScriptSecurityValidator.ContainsDangerousFormula(s) ||
+            w is Array a && a.Cast<object?>().Any(i => i is string t && OfficeScriptSecurityValidator.ContainsDangerousFormula(t)));
+    }
+
+    [Fact]
+    public async Task RuntimeGuard_SafeWritesAndExpressionLambdas_StillWork()
+    {
+        var target = new RecordingComTarget();
+        var globals = new TestScriptGlobals { targetRange = target };
+        const string code = """
+            var r = 3;
+            targetRange.Formula = "=SUM(A1:A" + r + ")";
+            targetRange.Formula += "+1";
+            Func<int, int> sq = x => x * x;
+            Action<string> log = s => Print(s);
+            log(sq(4).ToString());
+            """;
+
+        await RunFullyGuarded(code, globals);
+
+        Assert.Equal(["=SUM(A1:A3)", "=SUM(A1:A3)+1"], target.Writes);
+    }
+
+    [Fact]
+    public async Task RuntimeGuard_RecursiveExpressionLambda_ThrowsInsteadOfStackOverflow()
+    {
+        var globals = new TestScriptGlobals();
+        const string code = "Func<int, int> f = null; f = x => f(x + 1); Print(f(0));";
+
+        await Assert.ThrowsAsync<InsufficientExecutionStackException>(() => RunFullyGuarded(code, globals));
+    }
+
+    /// <summary>Same pipeline as the add-in runner: validate, syntactic guard, compile, semantic guard, compile, run.</summary>
+    private static async Task RunFullyGuarded(string code, TestScriptGlobals globals)
+    {
+        Assert.True(OfficeScriptSecurityValidator.Validate(code).IsValid, "validator should allow the literal-only parts");
+        var first = CSharpScript.Create<object>(ScriptGuardRewriter.Rewrite(code), Options, typeof(TestScriptGlobals));
+        Assert.Empty(first.Compile().Where(d => d.Severity == DiagnosticSeverity.Error));
+        var guarded = CSharpScript.Create<object>(
+            ScriptRuntimeGuardRewriter.Rewrite(first.GetCompilation()),
+            Options,
+            typeof(TestScriptGlobals));
+        Assert.Empty(guarded.Compile().Where(d => d.Severity == DiagnosticSeverity.Error));
+        globals.__ai_guard.Start(TimeSpan.FromSeconds(5));
+        await guarded.RunAsync(globals);
     }
 
     [Fact]

@@ -27,6 +27,34 @@ public sealed class AppSettings
     /// </summary>
     public bool AgySandbox { get; set; } = true;
 
+    /// <summary>Copies every setting from <paramref name="other"/> (used to pick up changes saved by another Office app).</summary>
+    public void CopyFrom(AppSettings other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        AgyExecutablePath = other.AgyExecutablePath;
+        DefaultModel = other.DefaultModel;
+        DefaultEffort = other.DefaultEffort;
+        TimeoutSeconds = other.TimeoutSeconds;
+        RetentionMaxDays = other.RetentionMaxDays;
+        RetentionMaxSessions = other.RetentionMaxSessions;
+        MaxUiMessages = other.MaxUiMessages;
+        MaxStoredMessagesPerSession = other.MaxStoredMessagesPerSession;
+        AgySandbox = other.AgySandbox;
+    }
+
+    /// <summary>
+    /// Applies a change on top of the latest settings on disk (so a change made in Word does not wipe one
+    /// just made in Excel), saves, and refreshes this in-memory instance with the merged result.
+    /// </summary>
+    public void UpdateAndSave(Action<AppSettings> change, string? path = null)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        var latest = Load(path);
+        change(latest);
+        latest.Save(path);
+        CopyFrom(latest);
+    }
+
     public static string DefaultConfigFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "OfficeAiChat",

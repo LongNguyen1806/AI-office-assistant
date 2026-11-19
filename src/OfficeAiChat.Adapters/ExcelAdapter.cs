@@ -41,9 +41,19 @@ public sealed class ExcelAdapter : IOfficeAdapter
         HashSet<nint>? ExistingSheetIds = null,
         HashSet<nint>? ExistingChartIds = null,
         IReadOnlyList<UsedRect>? PreUsed = null,
-        IReadOnlyList<UsedRect>? PostUsed = null);
+        IReadOnlyList<UsedRect>? PostUsed = null,
+        IReadOnlyList<FormatSnapshot>? Formats = null);
 
     private sealed record UsedRect(string SheetName, int Row1, int Col1, int Row2, int Col2);
+
+    /// <summary>Full copy (values, formulas, formats, merges, validation) of a range kept in the hidden snapshot workbook.</summary>
+    private sealed record FormatSnapshot(string SheetName, string SnapSheetName, string Address);
+
+    /// <summary>How many script undo entries keep a full-format copy (older ones fall back to values/formulas).</summary>
+    private const int MaxFormatSnapshots = 3;
+
+    private object? _snapshotWorkbook;
+    private readonly Queue<IReadOnlyList<FormatSnapshot>> _formatSnapshotOrder = new();
 
     private sealed record CellFillState(int Row, int Col, int ColorIndex, int Color);
 
@@ -762,6 +772,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
             var snapshottedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var existingSheetIds = CaptureWorksheetIdentities(wb);
             var existingChartIds = CaptureChartIdentities(wb);
+            List<FormatSnapshot>? formatSnapshots = null;
 
             bool origScreenUpdating = true;
             bool origEnableEvents = true;
@@ -779,6 +790,9 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 // Full pre-script snapshot of used cells (within budget) so Undo also restores cells the script
                 // wrote directly through COM, not only the target range and xl.* writes.
                 var preUsed = CaptureFullWorkbookSnapshot(wb, sheetName, scriptUndoAreas, snapshottedKeys);
+
+                // Excel clears its own Ctrl+Z stack after any add-in edit, so also keep a full copy (incl. formats).
+                formatSnapshots = CaptureFormatSnapshots(wb, preUsed);
 
                 if (isRangeTarget)
                 {
@@ -834,7 +848,9 @@ public sealed class ExcelAdapter : IOfficeAdapter
                     existingSheetIds,
                     existingChartIds,
                     preUsed,
-                    postUsed));
+                    postUsed,
+                    formatSnapshots));
+                RegisterFormatSnapshot(formatSnapshots);
 
                 if (!string.IsNullOrEmpty(pinId) && _pinnedRanges.Remove(pinId, out var usedPin))
                 {
@@ -846,6 +862,12 @@ public sealed class ExcelAdapter : IOfficeAdapter
             }
             catch (Exception ex)
             {
+                if (formatSnapshots is not null)
+                {
+                    RestoreFormatSnapshots(wb, formatSnapshots);
+                    DeleteFormatSheets(formatSnapshots);
+                }
+
                 RollbackCreatedCharts(wb, existingChartIds);
                 RollbackCreatedWorksheets(wb, existingSheetIds);
                 if (scriptUndoAreas.Count > 0)
@@ -1070,6 +1092,192 @@ public sealed class ExcelAdapter : IOfficeAdapter
         }
     }
 
+    /// <summary>
+    /// Hidden, never-saved workbook that holds full range copies for Undo. Marked Saved so Excel never
+    /// prompts for it on exit; it lives only in memory.
+    /// </summary>
+    private dynamic? EnsureSnapshotWorkbook(dynamic userWb)
+    {
+        if (_snapshotWorkbook is not null)
+        {
+            try
+            {
+                _ = Convert.ToString((object?)((dynamic)_snapshotWorkbook).Name);
+                return _snapshotWorkbook;
+            }
+            catch
+            {
+                _snapshotWorkbook = null; // closed by the user
+            }
+        }
+
+        try
+        {
+            dynamic snap = _excelApp.Workbooks.Add();
+            try { snap.Windows[1].Visible = false; } catch { }
+            snap.Saved = true;
+            _snapshotWorkbook = snap;
+            ReactivateUserWindow(userWb);
+            return snap;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ReactivateUserWindow(dynamic userWb)
+    {
+        try
+        {
+            if (_boundWindow is not null)
+            {
+                ((dynamic)_boundWindow).Activate();
+            }
+            else
+            {
+                userWb.Activate();
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Runs a range copy with alerts off and without dragging shapes/charts along (avoids duplicates).</summary>
+    private void WithQuietCopy(Action action)
+    {
+        bool origAlerts = true;
+        bool origCopyObjects = true;
+        bool origScreen = true;
+        try { origAlerts = (bool)_excelApp.DisplayAlerts; } catch { }
+        try { origCopyObjects = (bool)_excelApp.CopyObjectsWithCells; } catch { }
+        try { origScreen = (bool)_excelApp.ScreenUpdating; } catch { }
+        try
+        {
+            try { _excelApp.DisplayAlerts = false; } catch { }
+            try { _excelApp.CopyObjectsWithCells = false; } catch { }
+            try { _excelApp.ScreenUpdating = false; } catch { }
+            action();
+        }
+        finally
+        {
+            try { _excelApp.DisplayAlerts = origAlerts; } catch { }
+            try { _excelApp.CopyObjectsWithCells = origCopyObjects; } catch { }
+            try { _excelApp.ScreenUpdating = origScreen; } catch { }
+        }
+    }
+
+    private List<FormatSnapshot>? CaptureFormatSnapshots(dynamic wb, IReadOnlyList<UsedRect>? preUsed)
+    {
+        if (preUsed is null || preUsed.Count == 0)
+        {
+            return null;
+        }
+
+        var result = new List<FormatSnapshot>();
+        try
+        {
+            WithQuietCopy(() =>
+            {
+                var snapOrNull = EnsureSnapshotWorkbook(wb);
+                if (snapOrNull is null)
+                {
+                    return;
+                }
+
+                dynamic snap = snapOrNull;
+                foreach (var rect in preUsed)
+                {
+                    try
+                    {
+                        dynamic src = wb.Worksheets[rect.SheetName];
+                        dynamic srcRange = src.Range[src.Cells[rect.Row1, rect.Col1], src.Cells[rect.Row2, rect.Col2]];
+                        string address = Convert.ToString((object?)srcRange.Address[false, false]) ?? string.Empty;
+                        dynamic dstSheet = snap.Worksheets.Add();
+                        var snapSheetName = "u" + Guid.NewGuid().ToString("N")[..20];
+                        dstSheet.Name = snapSheetName;
+                        srcRange.Copy(dstSheet.Range[address]);
+                        result.Add(new FormatSnapshot(rect.SheetName, snapSheetName, address));
+                    }
+                    catch { }
+                }
+
+                try { snap.Saved = true; } catch { }
+                ReactivateUserWindow(wb);
+            });
+        }
+        catch { }
+
+        return result.Count == 0 ? null : result;
+    }
+
+    private void RestoreFormatSnapshots(dynamic wb, IReadOnlyList<FormatSnapshot> formats)
+    {
+        if (_snapshotWorkbook is null)
+        {
+            return;
+        }
+
+        WithQuietCopy(() =>
+        {
+            dynamic snap = _snapshotWorkbook;
+            foreach (var f in formats)
+            {
+                try
+                {
+                    dynamic dest = wb.Worksheets[f.SheetName].Range[f.Address];
+                    snap.Worksheets[f.SnapSheetName].Range[f.Address].Copy(dest);
+                }
+                catch { }
+            }
+
+            try { snap.Saved = true; } catch { }
+        });
+    }
+
+    private void RegisterFormatSnapshot(IReadOnlyList<FormatSnapshot>? formats)
+    {
+        if (formats is null)
+        {
+            return;
+        }
+
+        _formatSnapshotOrder.Enqueue(formats);
+        while (_formatSnapshotOrder.Count > MaxFormatSnapshots)
+        {
+            DeleteFormatSheets(_formatSnapshotOrder.Dequeue());
+        }
+    }
+
+    private void DeleteFormatSheets(IReadOnlyList<FormatSnapshot> formats)
+    {
+        if (_snapshotWorkbook is null)
+        {
+            return;
+        }
+
+        WithQuietCopy(() =>
+        {
+            dynamic snap = _snapshotWorkbook;
+            foreach (var f in formats)
+            {
+                try
+                {
+                    if ((int)snap.Worksheets.Count > 1)
+                    {
+                        snap.Worksheets[f.SnapSheetName].Delete();
+                    }
+                    else
+                    {
+                        snap.Worksheets[f.SnapSheetName].Cells.Clear();
+                    }
+                }
+                catch { }
+            }
+
+            try { snap.Saved = true; } catch { }
+        });
+    }
+
     /// <summary>True if any line/tab-separated cell in the text is a formula reaching outside the workbook.</summary>
     private static bool ContainsDangerousCellText(string text)
     {
@@ -1140,6 +1348,13 @@ public sealed class ExcelAdapter : IOfficeAdapter
             if (snapshot.PreUsed is not null && snapshot.PostUsed is not null)
             {
                 ClearGrownAreas(wb, snapshot.PreUsed, snapshot.PostUsed);
+            }
+
+            // 1) full copy back (formats, merges, values) 2) exact formulas from the in-memory snapshot.
+            if (snapshot.Formats is not null)
+            {
+                RestoreFormatSnapshots(wb, snapshot.Formats);
+                DeleteFormatSheets(snapshot.Formats);
             }
 
             RestoreUndoAreas(wb, snapshot.Areas);

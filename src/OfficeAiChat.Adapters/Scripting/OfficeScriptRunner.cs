@@ -64,7 +64,24 @@ internal static class OfficeScriptRunner
                 }
             }
 
-            return (script, null);
+            // Semantic pass: check every value written to / passed into COM at run time (catches formulas
+            // assembled by string concatenation) and guard expression-bodied lambdas against runaway recursion.
+            var runtimeGuardedCode = ScriptRuntimeGuardRewriter.Rewrite(script.GetCompilation());
+            var guardedScript = CSharpScript.Create<object>(
+                runtimeGuardedCode,
+                RestrictedOptions,
+                typeof(OfficeScriptGlobals),
+                SharedAssemblyLoader);
+            var guardErrors = guardedScript.Compile()
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .Select(d => d.ToString())
+                .ToList();
+            if (guardErrors.Count > 0)
+            {
+                return (null, "Lỗi biên dịch C# (sau khi chèn kiểm tra an toàn):\n" + string.Join("\n", guardErrors));
+            }
+
+            return (guardedScript, null);
         }
         catch (Exception ex)
         {
