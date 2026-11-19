@@ -542,10 +542,10 @@
       border: 1.6px solid var(--stroke-ink);
       background: linear-gradient(180deg, #FFFFFF 45%, #F2F7FF 100%);
       border-radius: 12px;
-      padding: 8px 10px;
+      padding: 6px 9px;
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      gap: 5px;
       box-shadow: inset 0 -2px 0 #DCE6FA;
     }
 
@@ -569,26 +569,19 @@
       flex-shrink: 0;
     }
 
+    /* Compact status strip next to the stars: blue = change pending review, green = kept (Xong). */
     .confidence-meter-pill {
-      height: 15px;
+      display: inline-block;
+      width: 38px;
+      height: 6px;
+      margin-right: 4px;
       border-radius: 999px;
-      border: 1.4px solid var(--stroke-ink);
+      border: 1px solid var(--stroke-ink);
       background: linear-gradient(90deg, #5288E8 0%, #6AC8D8 52%, #F4D371 100%);
-      padding: 0 7px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      box-shadow: inset 0 -1.5px 0 rgba(40, 46, 84, 0.14);
+      transition: background 200ms ease;
     }
     .confidence-meter-pill.done {
       background: linear-gradient(90deg, #6AC8D8 0%, #7DE0B8 55%, #A7F3D0 100%);
-    }
-    .meter-dot {
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: rgba(255, 255, 255, 0.92);
-      box-shadow: 0 0 3px rgba(255, 255, 255, 0.7);
     }
 
     .edit-status-actions {
@@ -633,23 +626,6 @@
       gap: 6px;
       min-width: 0;
       max-width: 100%;
-    }
-
-    .pin-carousel-wrap {
-      position: relative;
-      padding-right: 6px;
-    }
-    .pin-carousel-wrap::before {
-      content: "";
-      position: absolute;
-      top: 4px;
-      right: 0;
-      bottom: 4px;
-      left: 14px;
-      border-radius: 11px;
-      border: 1.4px solid var(--stroke-soft);
-      background: linear-gradient(180deg, #F6F9FF 0%, #DBE6FD 100%);
-      z-index: 0;
     }
 
     .pin-bar {
@@ -704,18 +680,6 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .pin-dots {
-      display: flex;
-      gap: 3px;
-      margin-top: 2px;
-    }
-    .pin-dots span {
-      width: 4px;
-      height: 4px;
-      border-radius: 50%;
-      background: #B9C7E6;
-    }
-    .pin-dots span.active { background: var(--btn-blue-bottom); width: 10px; border-radius: 999px; }
 
     .pin-bar-actions {
       display: flex;
@@ -784,21 +748,6 @@
     .mention-item:last-child { border-bottom: none; }
     .mention-item:hover { background: #ECF2FF; color: var(--btn-blue-bottom); }
 
-    .quick-prompts { display: flex; gap: 5px; flex-wrap: wrap; }
-    .quick-chip {
-      border: 1.4px solid var(--stroke-ink);
-      background: linear-gradient(180deg, #FFFFFF 45%, #E1EBFF 100%);
-      color: var(--text-heading);
-      font-size: 10.5px;
-      font-weight: 600;
-      padding: 3px 9px;
-      border-radius: 9px;
-      box-shadow: inset 0 -1.5px 0 #C8D7FA;
-      cursor: pointer;
-      transition: transform 110ms ease;
-    }
-    .quick-chip:hover { background: linear-gradient(180deg, #FFFFFF 20%, #D4E2FF 100%); }
-    .quick-chip:active { transform: translateY(1px); box-shadow: none; }
 
     /* Double-Ring Pill Input Box */
     .input-box {
@@ -1040,7 +989,7 @@
         <div id="mentionDropdown" class="mention-dropdown" role="listbox"></div>
 
         <!-- Stacked Carousel Pin Strip -->
-        <div class="pin-carousel-wrap">
+        <div>
           <div id="pinBar" class="pin-bar">
             <div class="pin-bar-left">
               <div class="pin-thumb-box" aria-hidden="true">
@@ -1048,9 +997,6 @@
               </div>
               <div class="pin-meta">
                 <span id="pinLabel" class="pin-label-text">Chưa ghim vùng chọn</span>
-                <div class="pin-dots" aria-hidden="true">
-                  <span class="active"></span><span></span><span></span>
-                </div>
               </div>
             </div>
             <div class="pin-bar-actions">
@@ -1062,13 +1008,6 @@
         </div>
 
         <div id="pinPreviewBox" class="pin-preview-box"></div>
-
-        <!-- Quick Replies Pills -->
-        <div class="quick-prompts">
-          <button class="quick-chip" data-prompt="Viết lại trang trọng, chặt chẽ hơn">Trang trọng hơn</button>
-          <button class="quick-chip" data-prompt="Rút gọn súc tích">Rút gọn</button>
-          <button class="quick-chip" data-prompt="Sửa lỗi chính tả và diễn đạt">Sửa lỗi</button>
-        </div>
 
         <!-- Double-Ring Pill Input Box -->
         <div class="input-box">
@@ -1407,13 +1346,11 @@
               <div class="confidence-header">
                 <span class="edit-status-title" id="${id}_statusTitle">✓ Đã sửa trực tiếp vào tài liệu (đã tô vàng nhẹ)</span>
                 <div class="pastel-stars" aria-hidden="true">
+                  <span class="confidence-meter-pill" title="Trạng thái thay đổi"></span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="#B9A6EC" stroke="#454D7C" stroke-width="1.8"><polygon points="12 2 15 9 22 9 16.5 14 18.5 21 12 17 5.5 21 7.5 14 2 9 9 9"/></svg>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="#8EC5FC" stroke="#454D7C" stroke-width="1.8"><polygon points="12 2 15 9 22 9 16.5 14 18.5 21 12 17 5.5 21 7.5 14 2 9 9 9"/></svg>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="#FDE68A" stroke="#454D7C" stroke-width="1.8"><polygon points="12 2 15 9 22 9 16.5 14 18.5 21 12 17 5.5 21 7.5 14 2 9 9 9"/></svg>
                 </div>
-              </div>
-              <div class="confidence-meter-pill" aria-hidden="true">
-                <span class="meter-dot"></span><span class="meter-dot"></span><span class="meter-dot"></span><span class="meter-dot"></span><span class="meter-dot"></span><span class="meter-dot"></span><span class="meter-dot"></span>
               </div>
               <div class="edit-status-actions" id="${id}_actions">
                 <button class="btn-secondary" onclick="clearHighlightAction(this)">✓ Xong (Bỏ màu vàng)</button>
@@ -1664,10 +1601,6 @@
         list.appendChild(item);
       });
     }
-
-    document.querySelectorAll('.quick-chip').forEach(c => {
-      c.onclick = () => { chatInput.value = c.dataset.prompt; chatInput.focus(); };
-    });
 
     chatInput.addEventListener('input', () => {
       const val = chatInput.value;
