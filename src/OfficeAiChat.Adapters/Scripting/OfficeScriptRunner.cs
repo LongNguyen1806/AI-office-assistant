@@ -20,7 +20,13 @@ internal static class OfficeScriptRunner
     private static readonly ScriptOptions RestrictedOptions = BuildRestrictedOptions(RestrictedReferences);
     private static readonly InteractiveAssemblyLoader SharedAssemblyLoader = BuildAssemblyLoader(RestrictedReferences);
 
-    public static (Script<object>? CompiledScript, string? ErrorMessage) ValidateAndCompile(string code)
+    /// <summary>Time budget for an &lt;office_script&gt; running on the Office UI thread.</summary>
+    public static readonly TimeSpan ScriptTimeBudget = TimeSpan.FromSeconds(60);
+
+    /// <summary>Time budget for a read-only &lt;office_query&gt;.</summary>
+    public static readonly TimeSpan QueryTimeBudget = TimeSpan.FromSeconds(30);
+
+    public static (Script<object>? CompiledScript, string? ErrorMessage) ValidateAndCompile(string code, bool readOnlyQuery = false)
     {
         var validation = OfficeScriptSecurityValidator.Validate(code);
         if (!validation.IsValid)
@@ -30,8 +36,10 @@ internal static class OfficeScriptRunner
 
         try
         {
+            // Inject loop/recursion guards so a runaway script cannot freeze Office.
+            var guardedCode = ScriptGuardRewriter.Rewrite(code);
             var script = CSharpScript.Create<object>(
-                code,
+                guardedCode,
                 RestrictedOptions,
                 typeof(OfficeScriptGlobals),
                 SharedAssemblyLoader);
@@ -47,6 +55,15 @@ internal static class OfficeScriptRunner
                 return (null, "Lỗi biên dịch C#:\n" + string.Join("\n", errors));
             }
 
+            if (readOnlyQuery)
+            {
+                var readOnly = OfficeScriptSecurityValidator.ValidateReadOnlyQuery(script.GetCompilation());
+                if (!readOnly.IsValid)
+                {
+                    return (null, readOnly.ErrorMessage);
+                }
+            }
+
             return (script, null);
         }
         catch (Exception ex)
@@ -55,10 +72,11 @@ internal static class OfficeScriptRunner
         }
     }
 
-    public static object? ExecuteCompiled(Script<object> script, OfficeScriptGlobals globals)
+    public static object? ExecuteCompiled(Script<object> script, OfficeScriptGlobals globals, TimeSpan? timeBudget = null)
     {
         var prevCtx = SynchronizationContext.Current;
         SynchronizationContext.SetSynchronizationContext(null);
+        globals.__ai_guard.Start(timeBudget ?? ScriptTimeBudget);
         try
         {
             return script.RunAsync(globals).GetAwaiter().GetResult().ReturnValue;

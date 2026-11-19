@@ -19,11 +19,46 @@ public sealed class PowerPointAdapter : IOfficeAdapter
     private readonly Stack<(int SlideId, string ShapeName, string PrevText)> _undoStack = new();
     private (int SlideId, string ShapeName, int Start, int Length)? _lastHighlighted;
 
-    public PowerPointAdapter(object pptApplication, Control uiDispatcher)
+    private readonly object? _boundWindow;
+    private readonly string _instanceId = Guid.NewGuid().ToString("N")[..8];
+
+    /// <param name="boundWindow">
+    /// The PowerPoint DocumentWindow hosting this adapter's task pane. When given, every read/write targets that
+    /// window's presentation, slide and selection instead of whichever presentation is active.
+    /// </param>
+    public PowerPointAdapter(object pptApplication, Control uiDispatcher, object? boundWindow = null)
     {
         _pptApp = pptApplication ?? throw new ArgumentNullException(nameof(pptApplication));
         _uiDispatcher = uiDispatcher ?? throw new ArgumentNullException(nameof(uiDispatcher));
+        _boundWindow = boundWindow;
     }
+
+    /// <summary>The document window this adapter works on, or null when it was closed / none is open.</summary>
+    private dynamic? TryGetWindow()
+    {
+        try
+        {
+            if (_boundWindow is not null)
+            {
+                dynamic win = _boundWindow;
+                _ = win.Presentation; // throws if the window was closed
+                return win;
+            }
+
+            return (int)_pptApp.Presentations.Count == 0 || (int)_pptApp.Windows.Count == 0 ? null : _pptApp.ActiveWindow;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private dynamic Win()
+    {
+        return TryGetWindow() ?? throw new InvalidOperationException("Bản trình chiếu của bảng chat này đã đóng.");
+    }
+
+    private dynamic Pres() => Win().Presentation;
 
     public OfficeAppType AppType => OfficeAppType.PowerPoint;
 
@@ -33,13 +68,21 @@ public sealed class PowerPointAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_pptApp.Presentations.Count == 0)
+                if (TryGetWindow() is null)
                 {
                     return "unsaved://PowerPoint";
                 }
 
-                string? fullName = Convert.ToString((object?)_pptApp.ActivePresentation.FullName);
-                return string.IsNullOrWhiteSpace(fullName) ? "unsaved://PowerPoint" : fullName;
+                dynamic pres = Pres();
+                string? fullName = Convert.ToString((object?)pres.FullName);
+                string? path = Convert.ToString((object?)pres.Path);
+                if (string.IsNullOrWhiteSpace(fullName))
+                {
+                    return "unsaved://PowerPoint";
+                }
+
+                // Unsaved presentations get a per-instance id so different blank files never share history.
+                return string.IsNullOrWhiteSpace(path) ? $"unsaved://PowerPoint/{fullName}/{_instanceId}" : fullName;
             }
             catch
             {
@@ -54,20 +97,20 @@ public sealed class PowerPointAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_pptApp.Presentations.Count == 0)
+                if (TryGetWindow() is null)
                 {
                     return string.Empty;
                 }
 
-                dynamic pres = _pptApp.ActivePresentation;
+                dynamic pres = Pres();
                 string name = Convert.ToString((object?)pres.Name) ?? "Presentation";
                 int totalSlides = (int)pres.Slides.Count;
-                int activeSlideIndex = (int)_pptApp.ActiveWindow.View.Slide.SlideIndex;
+                int activeSlideIndex = (int)Win().View.Slide.SlideIndex;
 
                 var sb = new StringBuilder();
                 sb.AppendLine($"PowerPoint: {name} ({totalSlides} slide, đang mở Slide {activeSlideIndex})");
 
-                dynamic activeSlide = _pptApp.ActiveWindow.View.Slide;
+                dynamic activeSlide = Win().View.Slide;
                 foreach (dynamic shape in activeSlide.Shapes)
                 {
                     if ((int)shape.HasTextFrame != 0 && (int)shape.TextFrame.HasText != 0)
@@ -97,14 +140,14 @@ public sealed class PowerPointAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_pptApp.Presentations.Count == 0)
+                if (TryGetWindow() is null)
                 {
                     return null;
                 }
 
-                dynamic sel = _pptApp.ActiveWindow.Selection;
+                dynamic sel = Win().Selection;
                 int selType = (int)sel.Type;
-                dynamic slide = _pptApp.ActiveWindow.View.Slide;
+                dynamic slide = Win().View.Slide;
                 int slideId = (int)slide.SlideID;
                 int slideIndex = (int)slide.SlideIndex;
 
@@ -172,14 +215,14 @@ public sealed class PowerPointAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_pptApp.Presentations.Count == 0 || !_pins.TryGetValue(pinId, out var target))
+                if (TryGetWindow() is null || !_pins.TryGetValue(pinId, out var target))
                 {
                     return false;
                 }
 
                 ClearLastHighlightInternal();
 
-                dynamic slide = _pptApp.ActivePresentation.Slides.FindBySlideID(target.SlideId);
+                dynamic slide = Pres().Slides.FindBySlideID(target.SlideId);
                 dynamic shape = slide.Shapes[target.ShapeName];
                 string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
                 _undoStack.Push((target.SlideId, target.ShapeName, prevText));
@@ -209,7 +252,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_pptApp.Presentations.Count == 0)
+                if (TryGetWindow() is null)
                 {
                     return false;
                 }
@@ -221,7 +264,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
                 if (!string.IsNullOrEmpty(pinId) && _pins.TryGetValue(pinId, out var target))
                 {
-                    dynamic slide = _pptApp.ActivePresentation.Slides.FindBySlideID(target.SlideId);
+                    dynamic slide = Pres().Slides.FindBySlideID(target.SlideId);
                     dynamic shape = slide.Shapes[target.ShapeName];
                     string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
                     _undoStack.Push((target.SlideId, target.ShapeName, prevText));
@@ -230,7 +273,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                     return true;
                 }
 
-                dynamic sel = _pptApp.ActiveWindow.Selection;
+                dynamic sel = Win().Selection;
                 int selType = (int)sel.Type;
                 if (selType == 3 /* ppSelectionText */)
                 {
@@ -239,7 +282,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                         if ((int)sel.ShapeRange.Count >= 1)
                         {
                             dynamic shape = sel.ShapeRange[1];
-                            int slideId = (int)_pptApp.ActiveWindow.View.Slide.SlideID;
+                            int slideId = (int)Win().View.Slide.SlideID;
                             string shapeName = Convert.ToString((object?)shape.Name) ?? string.Empty;
                             string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
                             if (!string.IsNullOrEmpty(shapeName))
@@ -259,7 +302,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                     && (int)sel.ShapeRange[1].HasTextFrame != 0)
                 {
                     dynamic shape = sel.ShapeRange[1];
-                    int slideId = (int)_pptApp.ActiveWindow.View.Slide.SlideID;
+                    int slideId = (int)Win().View.Slide.SlideID;
                     string shapeName = Convert.ToString((object?)shape.Name) ?? string.Empty;
                     string prevText = Convert.ToString((object?)shape.TextFrame.TextRange.Text) ?? string.Empty;
                     if (!string.IsNullOrEmpty(shapeName))
@@ -300,14 +343,14 @@ public sealed class PowerPointAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_pptApp.Presentations.Count == 0 || _undoStack.Count == 0)
+                if (TryGetWindow() is null || _undoStack.Count == 0)
                 {
                     return false;
                 }
 
                 ClearLastHighlightInternal();
                 var snap = _undoStack.Pop();
-                dynamic slide = _pptApp.ActivePresentation.Slides.FindBySlideID(snap.SlideId);
+                dynamic slide = Pres().Slides.FindBySlideID(snap.SlideId);
                 dynamic shape = slide.Shapes[snap.ShapeName];
                 shape.TextFrame.TextRange.Text = snap.PrevText;
                 return true;
@@ -329,7 +372,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
         return Task.FromResult(InvokeOnUi(() =>
         {
-            if ((int)_pptApp.Presentations.Count == 0)
+            if (TryGetWindow() is null)
             {
                 return new ScriptExecutionResult(false, "Chưa có bài trình chiếu PowerPoint nào đang mở.");
             }
@@ -339,7 +382,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 ClearLastHighlightInternal();
                 try { _pptApp.StartNewUndoEntry(); } catch { }
 
-                dynamic pres = _pptApp.ActivePresentation;
+                dynamic pres = Pres();
                 dynamic? targetRange = null;
 
                 if (!string.IsNullOrEmpty(pinId) && _pins.TryGetValue(pinId, out var target))
@@ -352,7 +395,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 object selObj;
                 try
                 {
-                    selObj = _pptApp.ActiveWindow.Selection;
+                    selObj = Win().Selection;
                 }
                 catch
                 {
@@ -402,7 +445,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
     public Task<ScriptExecutionResult> ExecuteOfficeQueryAsync(string csharpCode, string? pinId = null)
     {
-        var (script, compileError) = OfficeScriptRunner.ValidateAndCompile(csharpCode);
+        var (script, compileError) = OfficeScriptRunner.ValidateAndCompile(csharpCode, readOnlyQuery: true);
         if (script is null)
         {
             return Task.FromResult(new ScriptExecutionResult(false, compileError));
@@ -410,14 +453,14 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
         return Task.FromResult(InvokeOnUi(() =>
         {
-            if ((int)_pptApp.Presentations.Count == 0)
+            if (TryGetWindow() is null)
             {
                 return new ScriptExecutionResult(false, "Chưa có bài trình chiếu PowerPoint nào đang mở.");
             }
 
             try
             {
-                dynamic pres = _pptApp.ActivePresentation;
+                dynamic pres = Pres();
                 dynamic? targetRange = null;
 
                 if (!string.IsNullOrEmpty(pinId) && _pins.TryGetValue(pinId, out var target))
@@ -430,7 +473,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 object selObj;
                 try
                 {
-                    selObj = _pptApp.ActiveWindow.Selection;
+                    selObj = Win().Selection;
                 }
                 catch
                 {
@@ -455,7 +498,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                     Print = obj => printLog.AppendLine(Convert.ToString(obj))
                 };
 
-                var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals);
+                var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals, OfficeScriptRunner.QueryTimeBudget);
                 var output = OfficeScriptRunner.FormatOutput(printLog, retVal);
                 return new ScriptExecutionResult(
                     true,
@@ -491,14 +534,14 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
         try
         {
-            if ((int)_pptApp.Presentations.Count == 0)
+            if (TryGetWindow() is null)
             {
                 _lastHighlighted = null;
                 return false;
             }
 
             var (slideId, shapeName, start, length) = _lastHighlighted.Value;
-            dynamic slide = _pptApp.ActivePresentation.Slides.FindBySlideID(slideId);
+            dynamic slide = Pres().Slides.FindBySlideID(slideId);
             dynamic shape = slide.Shapes[shapeName];
             dynamic charRange = shape.TextFrame2.TextRange.Characters(start, length);
             charRange.Select();

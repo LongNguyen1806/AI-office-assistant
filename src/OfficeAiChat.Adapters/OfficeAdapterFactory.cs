@@ -8,7 +8,8 @@ namespace OfficeAiChat.Adapters;
 /// </summary>
 public static class OfficeAdapterFactory
 {
-    public static IOfficeAdapter Create(object officeApplication, Control uiDispatcher)
+    /// <param name="boundWindow">Office window hosting the task pane; the adapter then works only on that window's document.</param>
+    public static IOfficeAdapter Create(object officeApplication, Control uiDispatcher, object? boundWindow = null)
     {
         ArgumentNullException.ThrowIfNull(officeApplication);
         ArgumentNullException.ThrowIfNull(uiDispatcher);
@@ -25,14 +26,14 @@ public static class OfficeAdapterFactory
 
         if (appName.Contains("Excel", StringComparison.OrdinalIgnoreCase))
         {
-            return new ExcelAdapter(officeApplication, uiDispatcher);
+            return new ExcelAdapter(officeApplication, uiDispatcher, boundWindow);
         }
 
         if (appName.Contains("PowerPoint", StringComparison.OrdinalIgnoreCase))
         {
-            return new PowerPointAdapter(officeApplication, uiDispatcher);
+            return new PowerPointAdapter(officeApplication, uiDispatcher, boundWindow);
         }
 
-        return new WordAdapter(officeApplication, uiDispatcher);
+        return new WordAdapter(officeApplication, uiDispatcher, boundWindow);
     }
 }

@@ -232,6 +232,11 @@ public sealed class AgyCliClient : IAgyClient
             psi.ArgumentList.Add(request.ConversationId);
         }
 
+        if (request.Sandbox)
+        {
+            psi.ArgumentList.Add("--sandbox");
+        }
+
         if (linkedDir is not null)
         {
             psi.ArgumentList.Add("--add-dir");

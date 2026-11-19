@@ -17,10 +17,20 @@ namespace OfficeAiChat.AddIn;
 [ComDefaultInterface(typeof(IConnectCallbacks))]
 public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExtensibility, ICustomTaskPaneConsumer
 {
+    /// <summary>
+    /// One task pane per Office document window. Word/Excel/PowerPoint run every open file in one process,
+    /// so a single shared pane would chat about file A while editing whichever file is active.
+    /// </summary>
+    private sealed class PaneEntry
+    {
+        public required object Window { get; init; }
+        public required CustomTaskPane Pane { get; init; }
+        public TaskPaneControl? Control { get; set; }
+    }
+
+    private readonly List<PaneEntry> _panes = [];
     private object? _application;
     private ICTPFactory? _ctpFactory;
-    private CustomTaskPane? _taskPane;
-    private TaskPaneControl? _paneControl;
     private IRibbonUI? _ribbonUi;
 
     public void OnConnection(object Application, ext_ConnectMode ConnectMode, object AddInInst, ref Array custom)
@@ -30,16 +40,9 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
 
     public void OnDisconnection(ext_DisconnectMode RemoveMode, ref Array custom)
     {
-        if (_taskPane is not null)
+        foreach (var entry in _panes.ToList())
         {
-            try { _taskPane.Delete(); } catch { }
-            _taskPane = null;
-        }
-
-        if (_paneControl is not null)
-        {
-            try { _paneControl.Dispose(); } catch { }
-            _paneControl = null;
+            RemoveEntry(entry);
         }
 
         _ctpFactory = null;
@@ -136,41 +139,44 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
 
     public bool GetPanePressed(IRibbonControl control)
     {
-        if (_taskPane is null)
+        PruneDeadPanes();
+        var entry = FindEntry(ResolveWindow(control));
+        if (entry is null)
         {
             return false;
         }
 
         try
         {
-            return _taskPane.Visible;
+            return entry.Pane.Visible;
         }
         catch
         {
-            ResetStaleTaskPane();
+            RemoveEntry(entry);
             return false;
         }
     }
 
     public void OnTogglePane(IRibbonControl control, bool isPressed)
     {
-        EnsureTaskPaneCreated(visible: isPressed);
-        if (_taskPane is not null)
+        var entry = EnsureTaskPaneCreated(ResolveWindow(control), visible: isPressed);
+        if (entry is not null)
         {
             try
             {
-                _taskPane.Visible = isPressed;
+                entry.Pane.Visible = isPressed;
             }
             catch
             {
-                ResetStaleTaskPane();
-                EnsureTaskPaneCreated(visible: isPressed);
-                if (_taskPane is not null)
+                RemoveEntry(entry);
+                entry = EnsureTaskPaneCreated(ResolveWindow(control), visible: isPressed);
+                if (entry is not null)
                 {
-                    try { _taskPane.Visible = isPressed; } catch { }
+                    try { entry.Pane.Visible = isPressed; } catch { }
                 }
             }
         }
+
         _ribbonUi?.InvalidateControl("BtnToggleAiPane");
     }
 
@@ -178,29 +184,31 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
     {
         try
         {
-            EnsureTaskPaneCreated(visible: true);
-            if (_taskPane is not null)
+            // Right-click always happens in the active window; ribbon Context of a context menu is the selection.
+            var window = TryGetActiveWindow();
+            var entry = EnsureTaskPaneCreated(window, visible: true);
+            if (entry is not null)
             {
                 try
                 {
-                    _taskPane.Visible = true;
+                    entry.Pane.Visible = true;
                 }
                 catch
                 {
-                    ResetStaleTaskPane();
-                    EnsureTaskPaneCreated(visible: true);
-                    if (_taskPane is not null)
+                    RemoveEntry(entry);
+                    entry = EnsureTaskPaneCreated(window, visible: true);
+                    if (entry is not null)
                     {
-                        _taskPane.Visible = true;
+                        entry.Pane.Visible = true;
                     }
                 }
 
                 _ribbonUi?.InvalidateControl("BtnToggleAiPane");
             }
 
-            if (_paneControl is not null)
+            if (entry?.Control is not null)
             {
-                await _paneControl.PinSelectionFromHostAsync();
+                await entry.Control.PinSelectionFromHostAsync();
             }
         }
         catch (Exception ex)
@@ -240,57 +248,136 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
         }
     }
 
-    private void ResetStaleTaskPane()
+    /// <summary>The document window a ribbon callback belongs to (control.Context), or the active window.</summary>
+    private object? ResolveWindow(IRibbonControl? control)
     {
-        _taskPane = null;
-        if (_paneControl is not null)
+        try
         {
-            try { _paneControl.Dispose(); } catch { }
-            _paneControl = null;
+            var ctx = control?.Context;
+            if (ctx is not null)
+            {
+                _ = ((dynamic)ctx).WindowState; // only Window objects expose WindowState
+                return ctx;
+            }
+        }
+        catch
+        {
+            // Context is not a window (or unavailable) — use the active window.
+        }
+
+        return TryGetActiveWindow();
+    }
+
+    private object? TryGetActiveWindow()
+    {
+        try
+        {
+            return _application is null ? null : (object?)((dynamic)_application).ActiveWindow;
+        }
+        catch
+        {
+            return null; // e.g. Word start screen with no document open
         }
     }
 
-    private void EnsureTaskPaneCreated(bool visible)
+    private PaneEntry? FindEntry(object? window)
     {
-        if (_taskPane is not null)
-        {
-            try
-            {
-                _ = _taskPane.Visible;
-                return;
-            }
-            catch
-            {
-                ResetStaleTaskPane();
-            }
-        }
+        return window is null ? null : _panes.FirstOrDefault(e => IsSameComObject(e.Window, window));
+    }
 
-        if (_ctpFactory is null)
+    private static bool IsSameComObject(object a, object b)
+    {
+        if (ReferenceEquals(a, b))
         {
-            return;
+            return true;
         }
 
         try
         {
-            _taskPane = _ctpFactory.CreateCTP(
+            var pa = Marshal.GetIUnknownForObject(a);
+            var pb = Marshal.GetIUnknownForObject(b);
+            Marshal.Release(pa);
+            Marshal.Release(pb);
+            return pa == pb;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Drops panes whose document window has been closed.</summary>
+    private void PruneDeadPanes()
+    {
+        foreach (var entry in _panes.ToList())
+        {
+            try
+            {
+                _ = entry.Pane.Visible;
+                _ = ((dynamic)entry.Window).WindowState;
+            }
+            catch
+            {
+                RemoveEntry(entry);
+            }
+        }
+    }
+
+    private void RemoveEntry(PaneEntry entry)
+    {
+        _panes.Remove(entry);
+        try { entry.Pane.Delete(); } catch { }
+        if (entry.Control is not null)
+        {
+            try { entry.Control.Dispose(); } catch { }
+            entry.Control = null;
+        }
+    }
+
+    private PaneEntry? EnsureTaskPaneCreated(object? window, bool visible)
+    {
+        PruneDeadPanes();
+        var existing = FindEntry(window);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        if (_ctpFactory is null || window is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var pane = _ctpFactory.CreateCTP(
                 "OfficeAiChat.TaskPaneControl",
                 "Office AI Assistant",
-                Type.Missing);
+                window);
 
-            _taskPane.DockPosition = MsoCTPDockPosition.msoCTPDockPositionRight;
-            _taskPane.Width = 400;
+            pane.DockPosition = MsoCTPDockPosition.msoCTPDockPositionRight;
+            pane.Width = 400;
 
-            _paneControl = _taskPane.ContentControl as TaskPaneControl ?? TaskPaneControl.LatestInstance;
-            if (_paneControl is not null && _application is not null)
+            var entry = new PaneEntry
             {
-                _paneControl.InitializeHost(_application);
+                Window = window,
+                Pane = pane,
+                Control = pane.ContentControl as TaskPaneControl ?? TaskPaneControl.LatestInstance
+            };
+            _panes.Add(entry);
+
+            if (entry.Control is not null && _application is not null)
+            {
+                entry.Control.InitializeHost(_application, window);
             }
 
-            _taskPane.Visible = visible;
+            pane.Visible = visible;
+            return entry;
         }
         catch (Exception ex)
         {
             DiagnosticsLogger.LogError("EnsureTaskPaneCreated", ex);
+            return null;
         }
     }
 

@@ -4,9 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Office AI Assistant</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:" />
   <style>
     :root {
       /* Soft Tactile Outlined & Pastel Gradient Design Tokens */
@@ -1146,6 +1144,12 @@
         <label for="retentionDaysInput">Tự xóa phiên cũ sau (ngày)</label>
         <input id="retentionDaysInput" type="number" min="1" max="365" />
       </div>
+      <div class="form-row">
+        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+          <input id="agySandboxInput" type="checkbox" checked />
+          Chạy agy trong sandbox (khuyến nghị, hạn chế lệnh terminal)
+        </label>
+      </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
         <button id="btnCloseSettings" class="btn-secondary">Đóng</button>
         <button id="btnSaveSettings" class="btn-cta">Lưu cấu hình</button>
@@ -1270,6 +1274,7 @@
       document.getElementById('agyPathInput').value = s.agyExecutablePath || '';
       document.getElementById('timeoutInput').value = s.timeoutSeconds || 300;
       document.getElementById('retentionDaysInput').value = s.retentionMaxDays || 30;
+      document.getElementById('agySandboxInput').checked = s.agySandbox !== false;
       if (s.defaultModel) {
         ensureModelOptionExists(s.defaultModel, s.defaultModel);
         document.getElementById('modelSelect').value = s.defaultModel;
@@ -1598,6 +1603,7 @@
         agyExecutablePath: document.getElementById('agyPathInput').value.trim(),
         timeoutSeconds: parseInt(document.getElementById('timeoutInput').value, 10) || 300,
         retentionMaxDays: parseInt(document.getElementById('retentionDaysInput').value, 10) || 30,
+        agySandbox: document.getElementById('agySandboxInput').checked,
         defaultModel: document.getElementById('modelSelect').value
       });
       document.getElementById('settingsModal').classList.remove('show');
@@ -1745,19 +1751,6 @@
         model: document.getElementById('modelSelect').value
       });
     }
-
-    window.applyReplace = (id) => {
-      const text = document.getElementById(id + '_code')?.textContent || '';
-      postToHost('applyReplace', { text });
-    };
-    window.applyInsert = (id) => {
-      const text = document.getElementById(id + '_code')?.textContent || '';
-      postToHost('applyInsert', { text });
-    };
-    window.copyProposal = (id) => {
-      const text = document.getElementById(id + '_code')?.textContent || '';
-      navigator.clipboard?.writeText(text);
-    };
 
     function escapeHtml(str) {
       return (str || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));

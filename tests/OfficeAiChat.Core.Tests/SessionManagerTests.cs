@@ -94,6 +94,11 @@ public sealed class SessionManagerTests : IDisposable
         var s1 = _manager.CreateNewSession(@"D:\1.docx", OfficeAppType.Word);
         var s2 = _manager.CreateNewSession(@"D:\2.docx", OfficeAppType.Word);
         var s3 = _manager.CreateNewSession(@"D:\3.docx", OfficeAppType.Word);
+        foreach (var s in new[] { s1, s2, s3 })
+        {
+            s.Messages.Add(new ChatMessage("user", "Xin chào", DateTimeOffset.UtcNow));
+            _manager.SaveSession(s);
+        }
 
         // Expire s1 in both session file and index by writing directly and rebuilding index
         var s1File = Path.Combine(_tempDir, $"{s1.Id}.json");
@@ -106,6 +111,49 @@ public sealed class SessionManagerTests : IDisposable
 
         Assert.Equal(2, removed);
         Assert.Single(_manager.ListSessions());
+    }
+
+    [Fact]
+    public void ApplyRetentionPolicy_EmptySessionsDoNotEvictRealHistory()
+    {
+        var real = _manager.CreateNewSession(@"D:\Real.docx", OfficeAppType.Word);
+        real.Messages.Add(new ChatMessage("user", "Lịch sử thật", DateTimeOffset.UtcNow));
+        _manager.SaveSession(real);
+
+        // Opening the pane on many other files creates empty sessions afterwards (newer than the real one).
+        for (var i = 0; i < 5; i++)
+        {
+            _manager.CreateNewSession($@"D:\Opened{i}.docx", OfficeAppType.Word);
+        }
+
+        var removed = _manager.ApplyRetentionPolicy(maxAgeDays: 30, maxSessionCount: 1);
+
+        Assert.Equal(0, removed);
+        Assert.NotNull(_manager.LoadSession(real.Id));
+    }
+
+    [Fact]
+    public void GetOrCreateForDocument_UnsavedDocumentsWithDifferentIds_DoNotShareHistory()
+    {
+        var a = _manager.GetOrCreateForDocument("unsaved://Word/Document1/aaaa1111", OfficeAppType.Word);
+        a.Messages.Add(new ChatMessage("user", "Bí mật của tài liệu A", DateTimeOffset.UtcNow));
+        _manager.SaveSession(a);
+
+        var b = _manager.GetOrCreateForDocument("unsaved://Word/Document1/bbbb2222", OfficeAppType.Word);
+
+        Assert.NotEqual(a.Id, b.Id);
+        Assert.Empty(b.Messages);
+        Assert.Equal("unsaved://Word/Document1/aaaa1111", a.DocumentPath);
+    }
+
+    [Fact]
+    public void SaveSession_LeavesNoTempFilesBehind()
+    {
+        var s = _manager.CreateNewSession(@"D:\Atomic.docx", OfficeAppType.Word);
+        s.Messages.Add(new ChatMessage("user", "x", DateTimeOffset.UtcNow));
+        _manager.SaveSession(s);
+
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
     }
 
     [Fact]

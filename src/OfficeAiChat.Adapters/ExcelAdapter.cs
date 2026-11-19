@@ -4,6 +4,7 @@ using System.Text;
 using System.Windows.Forms;
 using OfficeAiChat.Adapters.Scripting;
 using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Scripting;
 
 namespace OfficeAiChat.Adapters;
 
@@ -30,29 +31,207 @@ public sealed class ExcelAdapter : IOfficeAdapter
         int Cols,
         object?[,] PrevFormulas);
 
+    /// <summary>
+    /// Undo entry: cell formulas captured before an edit, plus (for scripts) the sheet/chart identities that
+    /// existed before and the post-script used area per sheet so newly written cells can be cleared.
+    /// </summary>
     private sealed record UndoSnapshot(
-        IReadOnlyList<UndoAreaSnapshot> Areas);
+        object Workbook,
+        IReadOnlyList<UndoAreaSnapshot> Areas,
+        HashSet<nint>? ExistingSheetIds = null,
+        HashSet<nint>? ExistingChartIds = null,
+        IReadOnlyList<UsedRect>? PreUsed = null,
+        IReadOnlyList<UsedRect>? PostUsed = null);
+
+    private sealed record UsedRect(string SheetName, int Row1, int Col1, int Row2, int Col2);
 
     private sealed record CellFillState(int Row, int Col, int ColorIndex, int Color);
 
     private sealed record HighlightSnapshot(
+        object Workbook,
         string SheetName,
         string Address,
         IReadOnlyList<CellFillState>? OriginalFills);
 
+    /// <summary>
+    /// Pinned range bound to its own workbook and to a hidden workbook Name, so it survives row/column inserts
+    /// and can never be written into a different workbook that happens to have the same sheet name.
+    /// </summary>
+    private sealed record PinTarget(object Workbook, string SheetName, string Address, string NameId);
+
+    /// <summary>Max cells captured for a full pre-script snapshot (all sheets combined).</summary>
+    private const int MaxFullSnapshotCells = 200_000;
+
+    private static readonly TimeSpan BackupInterval = TimeSpan.FromMinutes(10);
+    private static readonly Dictionary<string, DateTime> LastBackupUtc = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly dynamic _excelApp;
     private readonly Control _uiDispatcher;
-    private readonly Dictionary<string, (string SheetName, string Address)> _pinnedRanges = new();
+    private readonly object? _boundWindow;
+    private readonly Dictionary<string, PinTarget> _pinnedRanges = new();
     private readonly Stack<UndoSnapshot> _undoStack = new();
     private HighlightSnapshot? _lastHighlighted;
 
-    public ExcelAdapter(object excelApplication, Control uiDispatcher)
+    /// <param name="boundWindow">
+    /// The Excel Window that hosts this adapter's task pane. When given, every read/write targets that
+    /// window's workbook/sheet/selection instead of whatever workbook happens to be active.
+    /// </param>
+    public ExcelAdapter(object excelApplication, Control uiDispatcher, object? boundWindow = null)
     {
         _excelApp = excelApplication ?? throw new ArgumentNullException(nameof(excelApplication));
         _uiDispatcher = uiDispatcher ?? throw new ArgumentNullException(nameof(uiDispatcher));
+        _boundWindow = boundWindow;
     }
 
     public OfficeAppType AppType => OfficeAppType.Excel;
+
+    /// <summary>The workbook this adapter works on, or null when it is closed / none is open.</summary>
+    private dynamic? TryGetWorkbook()
+    {
+        try
+        {
+            if (_boundWindow is not null)
+            {
+                return ((dynamic)_boundWindow).Parent;
+            }
+
+            return (int)_excelApp.Workbooks.Count == 0 ? null : _excelApp.ActiveWorkbook;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private dynamic GetActiveSheet(dynamic wb)
+    {
+        if (_boundWindow is not null)
+        {
+            try
+            {
+                return ((dynamic)_boundWindow).ActiveSheet;
+            }
+            catch
+            {
+                // Fall back to the workbook's own active sheet.
+            }
+        }
+
+        return wb.ActiveSheet;
+    }
+
+    private dynamic GetSelection()
+    {
+        if (_boundWindow is not null)
+        {
+            try
+            {
+                return ((dynamic)_boundWindow).Selection;
+            }
+            catch
+            {
+                // Fall back to the application selection.
+            }
+        }
+
+        return _excelApp.Selection;
+    }
+
+    private static bool IsSameComObject(object? a, object? b)
+    {
+        if (a is null || b is null)
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(a, b))
+        {
+            return true;
+        }
+
+        try
+        {
+            return GetComIdentity(a) == GetComIdentity(b);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Resolves a pin to its live range in its own workbook (following the hidden Name through row/column
+    /// inserts). Returns null when the workbook was closed or is not the workbook this adapter works on.
+    /// </summary>
+    private (dynamic Workbook, dynamic Range, string SheetName, string Address)? ResolvePinnedRange(PinTarget pin)
+    {
+        dynamic wb = pin.Workbook;
+        try
+        {
+            _ = Convert.ToString((object?)wb.Name); // throws if the workbook was closed
+        }
+        catch
+        {
+            return null;
+        }
+
+        var current = TryGetWorkbook();
+        if (current is null || !IsSameComObject(pin.Workbook, (object)current))
+        {
+            return null;
+        }
+
+        try
+        {
+            dynamic range = wb.Names.Item(pin.NameId).RefersToRange;
+            string sheetName = Convert.ToString((object?)range.Worksheet.Name) ?? pin.SheetName;
+            string address = Convert.ToString((object?)range.Address[false, false]) ?? pin.Address;
+            return (wb, range, sheetName, address);
+        }
+        catch
+        {
+            // Name missing (e.g. deleted by the user): fall back to the original sheet/address in the same workbook.
+        }
+
+        try
+        {
+            dynamic range = wb.Worksheets[pin.SheetName].Range[pin.Address];
+            return (wb, range, pin.SheetName, pin.Address);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void TryDeletePinName(PinTarget pin)
+    {
+        try
+        {
+            ((dynamic)pin.Workbook).Names.Item(pin.NameId).Delete();
+        }
+        catch
+        {
+            // Workbook closed or name already removed.
+        }
+    }
+
+    private static string BuildRefersTo(dynamic range, string sheetName)
+    {
+        var quotedSheet = "'" + sheetName.Replace("'", "''") + "'!";
+        var parts = new List<string>();
+        int areaCount = (int)range.Areas.Count;
+        for (var a = 1; a <= areaCount; a++)
+        {
+            string areaAddr = Convert.ToString((object?)range.Areas[a].Address[true, true]) ?? string.Empty;
+            if (!string.IsNullOrEmpty(areaAddr))
+            {
+                parts.Add(quotedSheet + areaAddr);
+            }
+        }
+
+        return "=" + string.Join(",", parts);
+    }
 
     public string GetActiveDocumentPath()
     {
@@ -60,13 +239,21 @@ public sealed class ExcelAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_excelApp.Workbooks.Count == 0)
+                var wb = TryGetWorkbook();
+                if (wb is null)
                 {
                     return "unsaved://Excel";
                 }
 
-                string? fullName = Convert.ToString((object?)_excelApp.ActiveWorkbook.FullName);
-                return string.IsNullOrWhiteSpace(fullName) ? "unsaved://Excel" : fullName;
+                string? fullName = Convert.ToString((object?)wb.FullName);
+                string? path = Convert.ToString((object?)wb.Path);
+                if (string.IsNullOrWhiteSpace(fullName))
+                {
+                    return "unsaved://Excel";
+                }
+
+                // Unsaved workbooks ("Book1") get a per-instance id so different blank workbooks never share history.
+                return string.IsNullOrWhiteSpace(path) ? $"unsaved://Excel/{fullName}/{_instanceId}" : fullName;
             }
             catch
             {
@@ -75,19 +262,22 @@ public sealed class ExcelAdapter : IOfficeAdapter
         });
     }
 
+    private readonly string _instanceId = Guid.NewGuid().ToString("N")[..8];
+
     public Task<string> GetDocumentContextAsync(string? activePinId = null)
     {
         return Task.FromResult(InvokeOnUi(() =>
         {
             try
             {
-                if ((int)_excelApp.Workbooks.Count == 0)
+                var wbOrNull = TryGetWorkbook();
+                if (wbOrNull is null)
                 {
                     return string.Empty;
                 }
 
-                dynamic wb = _excelApp.ActiveWorkbook;
-                dynamic sheet = _excelApp.ActiveSheet;
+                dynamic wb = wbOrNull;
+                dynamic sheet = GetActiveSheet(wb);
                 string wbName = Convert.ToString((object?)wb.Name) ?? "Workbook";
                 string sheetName = Convert.ToString((object?)sheet.Name) ?? "Sheet1";
 
@@ -167,12 +357,15 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 {
                     try
                     {
-                        dynamic pinnedSheet = wb.Worksheets[pinned.SheetName];
-                        dynamic firstCell = pinnedSheet.Range[pinned.Address].Cells[1, 1];
-                        string? formula = Convert.ToString((object?)firstCell.Formula);
-                        if (!string.IsNullOrWhiteSpace(formula) && formula.StartsWith('='))
+                        var resolved = ResolvePinnedRange(pinned);
+                        if (resolved is { } live)
                         {
-                            sb.AppendLine($"Công thức ô đầu vùng ghim ({pinned.SheetName}!{pinned.Address}): {formula}");
+                            dynamic firstCell = live.Range.Cells[1, 1];
+                            string? formula = Convert.ToString((object?)firstCell.Formula);
+                            if (!string.IsNullOrWhiteSpace(formula) && formula.StartsWith('='))
+                            {
+                                sb.AppendLine($"Công thức ô đầu vùng ghim ({live.SheetName}!{live.Address}): {formula}");
+                            }
                         }
                     }
                     catch { }
@@ -254,13 +447,15 @@ public sealed class ExcelAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_excelApp.Workbooks.Count == 0)
+                var wbOrNull = TryGetWorkbook();
+                if (wbOrNull is null)
                 {
                     return null;
                 }
 
-                dynamic sel = _excelApp.Selection;
-                dynamic sheet = _excelApp.ActiveSheet;
+                dynamic wb = wbOrNull;
+                dynamic sel = GetSelection();
+                dynamic sheet = GetActiveSheet(wb);
                 string sheetName = Convert.ToString((object?)sheet.Name) ?? "Sheet1";
                 string address = Convert.ToString((object?)sel.Address[false, false]) ?? "A1";
 
@@ -371,7 +566,17 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 }
 
                 var pinId = "_OfficeAiPin_" + Guid.NewGuid().ToString("N")[..8];
-                _pinnedRanges[pinId] = (sheetName, address);
+                try
+                {
+                    // Hidden workbook Name tracks the cells through row/column inserts and deletes.
+                    wb.Names.Add(pinId, BuildRefersTo(sel, sheetName), false);
+                }
+                catch
+                {
+                    // Protected workbook structure: fall back to sheet + address in this same workbook.
+                }
+
+                _pinnedRanges[pinId] = new PinTarget((object)wb, sheetName, address, pinId);
 
                 var words = cleaned.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
                 var formatSummary = areaCount == 1
@@ -392,18 +597,23 @@ public sealed class ExcelAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_excelApp.Workbooks.Count == 0 || !_pinnedRanges.TryGetValue(pinId, out var target))
+                if (!_pinnedRanges.TryGetValue(pinId, out var target) || ResolvePinnedRange(target) is not { } live)
+                {
+                    return false;
+                }
+
+                var normalized = newText.Trim();
+                if (ContainsDangerousCellText(normalized))
                 {
                     return false;
                 }
 
                 ClearLastHighlightInternal();
 
-                dynamic sheet = _excelApp.ActiveWorkbook.Worksheets[target.SheetName];
-                dynamic range = sheet.Range[target.Address];
-                SaveUndoSnapshot(target.SheetName, range);
+                dynamic wb = live.Workbook;
+                dynamic range = live.Range;
+                SaveUndoSnapshot(wb, live.SheetName, range);
 
-                var normalized = newText.Trim();
                 if (CountRangeCells(range) == 1)
                 {
                     range.Value2 = normalized;
@@ -436,8 +646,9 @@ public sealed class ExcelAdapter : IOfficeAdapter
                     }
                 }
 
-                ApplySoftYellowHighlight(range, target.SheetName, target.Address);
+                ApplySoftYellowHighlight(wb, range, live.SheetName, live.Address);
                 _pinnedRanges.Remove(pinId);
+                TryDeletePinName(target);
                 return true;
             }
             catch
@@ -453,11 +664,13 @@ public sealed class ExcelAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_excelApp.Workbooks.Count == 0)
+                var wbOrNull = TryGetWorkbook();
+                if (wbOrNull is null || ContainsDangerousCellText(newText.Trim()))
                 {
                     return false;
                 }
 
+                dynamic wb = wbOrNull;
                 ClearLastHighlightInternal();
 
                 string sheetName;
@@ -465,15 +678,20 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 dynamic targetRange;
                 if (!string.IsNullOrEmpty(pinId) && _pinnedRanges.TryGetValue(pinId, out var target))
                 {
-                    sheetName = target.SheetName;
-                    sheet = _excelApp.ActiveWorkbook.Worksheets[sheetName];
-                    targetRange = sheet.Range[target.Address];
+                    if (ResolvePinnedRange(target) is not { } live)
+                    {
+                        return false;
+                    }
+
+                    sheetName = live.SheetName;
+                    targetRange = live.Range;
+                    sheet = targetRange.Worksheet;
                 }
                 else
                 {
-                    sheet = _excelApp.ActiveSheet;
+                    sheet = GetActiveSheet(wb);
                     sheetName = Convert.ToString((object?)sheet.Name) ?? "Sheet1";
-                    targetRange = _excelApp.Selection;
+                    targetRange = GetSelection();
                 }
 
                 int areaCount = (int)targetRange.Areas.Count;
@@ -487,10 +705,10 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
                 dynamic dest = sheet.Cells[afterRow, startCol];
                 string destAddr = Convert.ToString((object?)dest.Address[false, false]) ?? "A1";
-                SaveUndoSnapshot(sheetName, dest);
+                SaveUndoSnapshot(wb, sheetName, dest);
 
                 dest.Value2 = newText.Trim();
-                ApplySoftYellowHighlight(dest, sheetName, destAddr);
+                ApplySoftYellowHighlight(wb, dest, sheetName, destAddr);
                 return true;
             }
             catch
@@ -504,7 +722,11 @@ public sealed class ExcelAdapter : IOfficeAdapter
     {
         return Task.FromResult(InvokeOnUi(() =>
         {
-            _pinnedRanges.Remove(pinId);
+            if (_pinnedRanges.Remove(pinId, out var pin))
+            {
+                TryDeletePinName(pin);
+            }
+
             return true;
         }));
     }
@@ -529,12 +751,13 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
         return Task.FromResult(InvokeOnUi(() =>
         {
-            if ((int)_excelApp.Workbooks.Count == 0)
+            var wbOrNull = TryGetWorkbook();
+            if (wbOrNull is null)
             {
                 return new ScriptExecutionResult(false, "Chưa có Workbook Excel nào đang mở.");
             }
 
-            object wb = _excelApp.ActiveWorkbook;
+            object wb = wbOrNull;
             var scriptUndoAreas = new List<UndoAreaSnapshot>();
             var snapshottedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var existingSheetIds = CaptureWorksheetIdentities(wb);
@@ -553,6 +776,10 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 ClearLastHighlightInternal();
                 TryCreateSafeBackup(wb);
 
+                // Full pre-script snapshot of used cells (within budget) so Undo also restores cells the script
+                // wrote directly through COM, not only the target range and xl.* writes.
+                var preUsed = CaptureFullWorkbookSnapshot(wb, sheetName, scriptUndoAreas, snapshottedKeys);
+
                 if (isRangeTarget)
                 {
                     TryCollectUndoAreas(sheetName, address, targetRange, snapshottedKeys, scriptUndoAreas);
@@ -562,7 +789,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
                 void HighlightFn(object target)
                 {
-                    ApplySoftYellowHighlight(target, sheetName, address);
+                    ApplySoftYellowHighlight(wb, target, sheetName, address);
                 }
 
                 void OnBeforeRangeWrite(object targetRangeObj)
@@ -580,7 +807,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 object selectionObj;
                 try
                 {
-                    selectionObj = _excelApp.Selection;
+                    selectionObj = GetSelection();
                 }
                 catch
                 {
@@ -595,19 +822,23 @@ public sealed class ExcelAdapter : IOfficeAdapter
                     targetRange = targetRange,
                     Highlight = HighlightFn,
                     Print = obj => printLog.AppendLine(Convert.ToString(obj)),
-                    xl = new ExcelScriptToolkit((object)_excelApp, OnBeforeRangeWrite)
+                    xl = new ExcelScriptToolkit((object)_excelApp, OnBeforeRangeWrite, workbook: wb)
                 };
 
                 var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals);
 
-                if (scriptUndoAreas.Count > 0)
-                {
-                    _undoStack.Push(new UndoSnapshot(scriptUndoAreas));
-                }
+                var postUsed = preUsed is null ? null : CaptureUsedRects(wb, preUsed.Select(p => p.SheetName));
+                _undoStack.Push(new UndoSnapshot(
+                    wb,
+                    scriptUndoAreas,
+                    existingSheetIds,
+                    existingChartIds,
+                    preUsed,
+                    postUsed));
 
-                if (!string.IsNullOrEmpty(pinId))
+                if (!string.IsNullOrEmpty(pinId) && _pinnedRanges.Remove(pinId, out var usedPin))
                 {
-                    _pinnedRanges.Remove(pinId);
+                    TryDeletePinName(usedPin);
                 }
 
                 var output = OfficeScriptRunner.FormatOutput(printLog, retVal);
@@ -641,7 +872,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
     public Task<ScriptExecutionResult> ExecuteOfficeQueryAsync(string csharpCode, string? pinId = null)
     {
-        var (script, compileError) = OfficeScriptRunner.ValidateAndCompile(csharpCode);
+        var (script, compileError) = OfficeScriptRunner.ValidateAndCompile(csharpCode, readOnlyQuery: true);
         if (script is null)
         {
             return Task.FromResult(new ScriptExecutionResult(false, compileError));
@@ -649,12 +880,13 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
         return Task.FromResult(InvokeOnUi(() =>
         {
-            if ((int)_excelApp.Workbooks.Count == 0)
+            var wbOrNull = TryGetWorkbook();
+            if (wbOrNull is null)
             {
                 return new ScriptExecutionResult(false, "Chưa có Workbook Excel nào đang mở.");
             }
 
-            object wb = _excelApp.ActiveWorkbook;
+            object wb = wbOrNull;
             try
             {
                 var (_, _, targetRange, _) = ResolveTargetRange(wb, pinId);
@@ -663,7 +895,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
                 object selectionObj;
                 try
                 {
-                    selectionObj = _excelApp.Selection;
+                    selectionObj = GetSelection();
                 }
                 catch
                 {
@@ -678,10 +910,10 @@ public sealed class ExcelAdapter : IOfficeAdapter
                     targetRange = targetRange,
                     Highlight = _ => { },
                     Print = obj => printLog.AppendLine(Convert.ToString(obj)),
-                    xl = new ExcelScriptToolkit((object)_excelApp, isReadOnly: true)
+                    xl = new ExcelScriptToolkit((object)_excelApp, isReadOnly: true, workbook: wb)
                 };
 
-                var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals);
+                var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals, OfficeScriptRunner.QueryTimeBudget);
                 var output = OfficeScriptRunner.FormatOutput(printLog, retVal, OfficeScriptRunner.DefaultQueryMaxOutputLength);
                 return new ScriptExecutionResult(
                     true,
@@ -699,24 +931,17 @@ public sealed class ExcelAdapter : IOfficeAdapter
     private (string SheetName, string Address, dynamic TargetRange, bool IsRangeTarget) ResolveTargetRange(object workbookObj, string? pinId)
     {
         dynamic wb = workbookObj;
-        if (!string.IsNullOrEmpty(pinId) && _pinnedRanges.TryGetValue(pinId, out var target))
+        if (!string.IsNullOrEmpty(pinId) && _pinnedRanges.TryGetValue(pinId, out var target)
+            && ResolvePinnedRange(target) is { } live)
         {
-            try
-            {
-                dynamic pinnedSheet = wb.Worksheets[target.SheetName];
-                return (target.SheetName, target.Address, pinnedSheet.Range[target.Address], true);
-            }
-            catch
-            {
-                // Pinned sheet/range may have been renamed or deleted; fall back cleanly.
-            }
+            return (live.SheetName, live.Address, live.Range, true);
         }
 
-        dynamic activeSheet = wb.ActiveSheet;
+        dynamic activeSheet = GetActiveSheet(wb);
         string activeSheetName = Convert.ToString((object?)activeSheet.Name) ?? "Sheet1";
         try
         {
-            dynamic sel = _excelApp.Selection;
+            dynamic sel = GetSelection();
             string addr = Convert.ToString((object?)sel.Address[false, false]) ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(addr))
             {
@@ -734,12 +959,137 @@ public sealed class ExcelAdapter : IOfficeAdapter
         return (activeSheetName, fallbackAddr, fallback, false);
     }
 
-    private void SaveUndoSnapshot(string sheetName, dynamic range)
+    /// <summary>
+    /// Snapshots the UsedRange formulas of the target sheet first, then the other worksheets, while the
+    /// total stays within <see cref="MaxFullSnapshotCells"/>. Returns the pre-script used rectangles, or null
+    /// when even the target sheet is too large (Undo then falls back to target/xl snapshots + file backup).
+    /// </summary>
+    private static List<UsedRect>? CaptureFullWorkbookSnapshot(
+        dynamic wb,
+        string preferredSheet,
+        List<UndoAreaSnapshot> areas,
+        HashSet<string> snapshottedKeys)
     {
-        var areaSnapshots = CaptureUndoAreas(sheetName, range);
+        var sheetNames = new List<string> { preferredSheet };
+        try
+        {
+            int count = (int)wb.Worksheets.Count;
+            for (var i = 1; i <= count; i++)
+            {
+                string name = Convert.ToString((object?)wb.Worksheets[i].Name) ?? string.Empty;
+                if (!string.IsNullOrEmpty(name) && !sheetNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    sheetNames.Add(name);
+                }
+            }
+        }
+        catch { }
+
+        var rects = new List<UsedRect>();
+        long budget = MaxFullSnapshotCells;
+        foreach (var name in sheetNames)
+        {
+            try
+            {
+                dynamic used = wb.Worksheets[name].UsedRange;
+                int rows = (int)used.Rows.Count;
+                int cols = (int)used.Columns.Count;
+                long cells = (long)rows * cols;
+                if (cells > budget)
+                {
+                    continue;
+                }
+
+                int row1 = (int)used.Row;
+                int col1 = (int)used.Column;
+                var formulas = ReadRange2D(used, rows, cols, useFormula: true);
+                areas.Add(new UndoAreaSnapshot(name, row1, col1, rows, cols, formulas));
+                snapshottedKeys.Add($"{name}!*");
+                rects.Add(new UsedRect(name, row1, col1, row1 + rows - 1, col1 + cols - 1));
+                budget -= cells;
+            }
+            catch { }
+        }
+
+        return rects.Count == 0 ? null : rects;
+    }
+
+    private static List<UsedRect> CaptureUsedRects(dynamic wb, IEnumerable<string> sheetNames)
+    {
+        var rects = new List<UsedRect>();
+        foreach (var name in sheetNames)
+        {
+            try
+            {
+                dynamic used = wb.Worksheets[name].UsedRange;
+                int row1 = (int)used.Row;
+                int col1 = (int)used.Column;
+                rects.Add(new UsedRect(name, row1, col1, row1 + (int)used.Rows.Count - 1, col1 + (int)used.Columns.Count - 1));
+            }
+            catch { }
+        }
+
+        return rects;
+    }
+
+    /// <summary>
+    /// Clears cells a script wrote outside the pre-script UsedRange (the area grown by the script),
+    /// which the formula snapshot cannot restore on its own.
+    /// </summary>
+    private static void ClearGrownAreas(dynamic wb, IReadOnlyList<UsedRect> preUsed, IReadOnlyList<UsedRect> postUsed)
+    {
+        foreach (var post in postUsed)
+        {
+            var pre = preUsed.FirstOrDefault(p => string.Equals(p.SheetName, post.SheetName, StringComparison.OrdinalIgnoreCase));
+            if (pre is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                dynamic sheet = wb.Worksheets[post.SheetName];
+                void ClearRect(int r1, int c1, int r2, int c2)
+                {
+                    if (r1 > r2 || c1 > c2)
+                    {
+                        return;
+                    }
+
+                    sheet.Range[sheet.Cells[r1, c1], sheet.Cells[r2, c2]].ClearContents();
+                }
+
+                ClearRect(post.Row1, post.Col1, Math.Min(post.Row2, pre.Row1 - 1), post.Col2);   // above
+                ClearRect(Math.Max(post.Row1, pre.Row2 + 1), post.Col1, post.Row2, post.Col2);   // below
+                var midTop = Math.Max(post.Row1, pre.Row1);
+                var midBottom = Math.Min(post.Row2, pre.Row2);
+                ClearRect(midTop, post.Col1, midBottom, Math.Min(post.Col2, pre.Col1 - 1));      // left
+                ClearRect(midTop, Math.Max(post.Col1, pre.Col2 + 1), midBottom, post.Col2);      // right
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>True if any line/tab-separated cell in the text is a formula reaching outside the workbook.</summary>
+    private static bool ContainsDangerousCellText(string text)
+    {
+        foreach (var cell in text.Split(['\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (OfficeScriptSecurityValidator.ContainsDangerousFormula(cell))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void SaveUndoSnapshot(dynamic wb, string sheetName, dynamic range)
+    {
+        List<UndoAreaSnapshot> areaSnapshots = CaptureUndoAreas(sheetName, range);
         if (areaSnapshots.Count > 0)
         {
-            _undoStack.Push(new UndoSnapshot(areaSnapshots));
+            _undoStack.Push(new UndoSnapshot((object)wb, areaSnapshots));
         }
     }
 
@@ -770,14 +1120,39 @@ public sealed class ExcelAdapter : IOfficeAdapter
     {
         try
         {
-            if ((int)_excelApp.Workbooks.Count == 0 || _undoStack.Count == 0)
+            if (_undoStack.Count == 0)
             {
                 return false;
             }
 
             ClearLastHighlightInternal();
             var snapshot = _undoStack.Pop();
-            RestoreUndoAreas(_excelApp.ActiveWorkbook, snapshot.Areas);
+            dynamic wb = snapshot.Workbook;
+            try
+            {
+                _ = Convert.ToString((object?)wb.Name); // throws if the workbook was closed
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (snapshot.PreUsed is not null && snapshot.PostUsed is not null)
+            {
+                ClearGrownAreas(wb, snapshot.PreUsed, snapshot.PostUsed);
+            }
+
+            RestoreUndoAreas(wb, snapshot.Areas);
+            if (snapshot.ExistingChartIds is not null)
+            {
+                RollbackCreatedCharts(wb, snapshot.ExistingChartIds);
+            }
+
+            if (snapshot.ExistingSheetIds is not null)
+            {
+                RollbackCreatedWorksheets(wb, snapshot.ExistingSheetIds);
+            }
+
             return true;
         }
         catch
@@ -818,7 +1193,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
         }
     }
 
-    private void ApplySoftYellowHighlight(dynamic range, string fallbackSheetName, string fallbackAddress)
+    private void ApplySoftYellowHighlight(object wb, dynamic range, string fallbackSheetName, string fallbackAddress)
     {
         try
         {
@@ -856,7 +1231,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
             }
 
             range.Interior.Color = SoftYellowOleColor;
-            _lastHighlighted = new HighlightSnapshot(hlSheet, hlAddr, fills);
+            _lastHighlighted = new HighlightSnapshot(wb, hlSheet, hlAddr, fills);
         }
         catch
         {
@@ -876,12 +1251,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
         try
         {
-            if ((int)_excelApp.Workbooks.Count == 0)
-            {
-                return false;
-            }
-
-            dynamic sheet = _excelApp.ActiveWorkbook.Worksheets[snapshot.SheetName];
+            dynamic sheet = ((dynamic)snapshot.Workbook).Worksheets[snapshot.SheetName];
             if (snapshot.OriginalFills is { Count: > 0 })
             {
                 foreach (var fill in snapshot.OriginalFills)
@@ -1196,6 +1566,17 @@ public sealed class ExcelAdapter : IOfficeAdapter
             if (info.Length > 50L * 1024 * 1024)
             {
                 return;
+            }
+
+            // SaveCopyAs blocks the Office UI thread; one backup per workbook every few minutes is enough.
+            lock (LastBackupUtc)
+            {
+                if (LastBackupUtc.TryGetValue(fullName, out var last) && DateTime.UtcNow - last < BackupInterval)
+                {
+                    return;
+                }
+
+                LastBackupUtc[fullName] = DateTime.UtcNow;
             }
 
             var backupDir = Path.Combine(

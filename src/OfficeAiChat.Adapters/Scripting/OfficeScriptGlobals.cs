@@ -1,3 +1,5 @@
+using OfficeAiChat.Core.Scripting;
+
 namespace OfficeAiChat.Adapters.Scripting;
 
 /// <summary>
@@ -12,4 +14,7 @@ public sealed class OfficeScriptGlobals
     public required Action<object> Highlight { get; init; }
     public Action<object?> Print { get; init; } = _ => { };
     public ExcelScriptToolkit? xl { get; init; }
+
+    /// <summary>Host-only time/recursion guard reached by code injected by <see cref="ScriptGuardRewriter"/>.</summary>
+    public ScriptExecutionGuard __ai_guard { get; } = new();
 }

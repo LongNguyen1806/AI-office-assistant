@@ -107,7 +107,8 @@ public sealed record AgyRequest(
     string? ConversationId = null,
     string? LinkedFolderPath = null,
     int TimeoutSeconds = 300,
-    string? Effort = null);
+    string? Effort = null,
+    bool Sandbox = false);
 
 /// <summary>
 /// Abstraction for running agy CLI prompts asynchronously.

@@ -20,6 +20,7 @@ public sealed partial class ExcelScriptToolkit
     private readonly dynamic _excelApp;
     private readonly Action<object>? _onBeforeRangeWrite;
     private readonly bool _isReadOnly;
+    private readonly object? _workbook;
 
     [GeneratedRegex(@"/\*[\s\S]*?\*/|--[^\r\n]*|'(?:''|[^'])*'", RegexOptions.Compiled)]
     private static partial Regex SqlCommentsAndLiteralsRegex();
@@ -27,11 +28,35 @@ public sealed partial class ExcelScriptToolkit
     [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|LOAD_EXTENSION)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex ForbiddenSqlKeywordsRegex();
 
-    public ExcelScriptToolkit(dynamic excelApp, Action<object>? onBeforeRangeWrite = null, bool isReadOnly = false)
+    public ExcelScriptToolkit(dynamic excelApp, Action<object>? onBeforeRangeWrite = null, bool isReadOnly = false, object? workbook = null)
     {
         _excelApp = excelApp ?? throw new ArgumentNullException(nameof(excelApp));
         _onBeforeRangeWrite = onBeforeRangeWrite;
         _isReadOnly = isReadOnly;
+        _workbook = workbook;
+    }
+
+    /// <summary>Workbook this toolkit is bound to (the pane's own workbook), falling back to the active one.</summary>
+    private dynamic Workbook => _workbook ?? _excelApp.ActiveWorkbook;
+
+    /// <summary>
+    /// Rejects cell content that would make Excel reach outside the workbook (WEBSERVICE, IMAGE, RTD, CALL, DDE...).
+    /// </summary>
+    private static void EnsureSafeCellContent(object? value)
+    {
+        switch (value)
+        {
+            case string text when OfficeAiChat.Core.Scripting.OfficeScriptSecurityValidator.ContainsDangerousFormula(text):
+                throw new InvalidOperationException(
+                    "Công thức truy cập bên ngoài workbook (WEBSERVICE, IMAGE, RTD, CALL, DDE...) bị cấm vì lý do an toàn.");
+            case Array array:
+                foreach (var item in array)
+                {
+                    EnsureSafeCellContent(item);
+                }
+
+                break;
+        }
     }
 
     private void EnsureWritable(string operation)
@@ -116,6 +141,7 @@ public sealed partial class ExcelScriptToolkit
     public int WriteValues(dynamic rangeOrTopLeft, object?[,] data)
     {
         EnsureWritable(nameof(WriteValues));
+        EnsureSafeCellContent(data);
         int rows = data.GetLength(0);
         int cols = data.GetLength(1);
         if (rows == 0 || cols == 0)
@@ -158,6 +184,7 @@ public sealed partial class ExcelScriptToolkit
     public int WriteFormulas(dynamic rangeOrTopLeft, string?[,] formulas, bool useFormula2 = true)
     {
         EnsureWritable(nameof(WriteFormulas));
+        EnsureSafeCellContent(formulas);
         int rows = formulas.GetLength(0);
         int cols = formulas.GetLength(1);
         if (rows == 0 || cols == 0)
@@ -201,6 +228,7 @@ public sealed partial class ExcelScriptToolkit
     public void SetFormula2(dynamic cellOrRange, string formula)
     {
         EnsureWritable(nameof(SetFormula2));
+        EnsureSafeCellContent(formula);
         _onBeforeRangeWrite?.Invoke((object)cellOrRange);
         AssignFormulaPayload(cellOrRange, formula, useFormula2: true);
     }
@@ -495,7 +523,7 @@ public sealed partial class ExcelScriptToolkit
             safeName = safeName[..31];
         }
 
-        dynamic wb = _excelApp.ActiveWorkbook;
+        dynamic wb = Workbook;
         int count = (int)wb.Worksheets.Count;
         for (var i = 1; i <= count; i++)
         {
@@ -884,7 +912,7 @@ public sealed partial class ExcelScriptToolkit
     {
         if (namedTables is null || namedTables.Length == 0)
         {
-            return QuerySql(sql, _excelApp.ActiveSheet, null);
+            return QuerySql(sql, Workbook.ActiveSheet, null);
         }
 
         if (namedTables.Length == 1 && namedTables[0] is IDictionary<string, object> dict)

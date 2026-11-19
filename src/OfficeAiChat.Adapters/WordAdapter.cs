@@ -51,10 +51,58 @@ public sealed partial class WordAdapter : IOfficeAdapter
     [GeneratedRegex(@"<t[dh]\b[^>]*>([\s\S]*?)</t[dh]>", RegexOptions.IgnoreCase)]
     private static partial Regex HtmlCellRegex();
 
-    public WordAdapter(object wordApplication, Control uiDispatcher)
+    private readonly object? _boundWindow;
+    private readonly string _instanceId = Guid.NewGuid().ToString("N")[..8];
+
+    /// <param name="boundWindow">
+    /// The Word Window hosting this adapter's task pane. When given, every read/write targets that window's
+    /// document and selection instead of whichever document is active, so several open files never mix.
+    /// </param>
+    public WordAdapter(object wordApplication, Control uiDispatcher, object? boundWindow = null)
     {
         _wordApp = wordApplication ?? throw new ArgumentNullException(nameof(wordApplication));
         _uiDispatcher = uiDispatcher ?? throw new ArgumentNullException(nameof(uiDispatcher));
+        _boundWindow = boundWindow;
+    }
+
+    /// <summary>The document this adapter works on, or null when it was closed / none is open.</summary>
+    private dynamic? TryGetDocument()
+    {
+        try
+        {
+            if (_boundWindow is not null)
+            {
+                return ((dynamic)_boundWindow).Document;
+            }
+
+            return (int)_wordApp.Documents.Count == 0 ? null : _wordApp.ActiveDocument;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private dynamic ActiveDoc()
+    {
+        return TryGetDocument() ?? throw new InvalidOperationException("Tài liệu Word của bảng chat này đã đóng.");
+    }
+
+    private dynamic GetSelection()
+    {
+        if (_boundWindow is not null)
+        {
+            try
+            {
+                return ((dynamic)_boundWindow).Selection;
+            }
+            catch
+            {
+                // Fall back to the application selection.
+            }
+        }
+
+        return _wordApp.Selection;
     }
 
     public OfficeAppType AppType => OfficeAppType.Word;
@@ -65,13 +113,21 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return "unsaved://Word";
                 }
 
-                string? fullName = Convert.ToString((object?)_wordApp.ActiveDocument.FullName);
-                return string.IsNullOrWhiteSpace(fullName) ? "unsaved://Word" : fullName;
+                dynamic doc = ActiveDoc();
+                string? fullName = Convert.ToString((object?)doc.FullName);
+                string? path = Convert.ToString((object?)doc.Path);
+                if (string.IsNullOrWhiteSpace(fullName))
+                {
+                    return "unsaved://Word";
+                }
+
+                // Unsaved documents ("Document1") get a per-instance id so different blank documents never share history.
+                return string.IsNullOrWhiteSpace(path) ? $"unsaved://Word/{fullName}/{_instanceId}" : fullName;
             }
             catch
             {
@@ -86,12 +142,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return string.Empty;
                 }
 
-                dynamic doc = _wordApp.ActiveDocument;
+                dynamic doc = ActiveDoc();
                 string docName = Convert.ToString((object?)doc.Name) ?? "Document";
                 int paraCount = (int)doc.Paragraphs.Count;
                 int tableCount = (int)doc.Tables.Count;
@@ -167,12 +223,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return null;
                 }
 
-                dynamic sel = _wordApp.Selection;
+                dynamic sel = GetSelection();
                 string rawText = Convert.ToString((object?)sel.Text) ?? string.Empty;
                 var cleaned = NormalizeWordText(rawText);
                 if (string.IsNullOrWhiteSpace(cleaned))
@@ -215,7 +271,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                     }
                 }
 
-                _wordApp.ActiveDocument.Bookmarks.Add(pinId, range);
+                ActiveDoc().Bookmarks.Add(pinId, range);
 
                 var formatSummary = ReadFormatSummary(range);
                 var structured = ReadStructuredContent(range);
@@ -243,12 +299,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return false;
                 }
 
-                dynamic doc = _wordApp.ActiveDocument;
+                dynamic doc = ActiveDoc();
                 if (!(bool)doc.Bookmarks.Exists(pinId))
                 {
                     return false;
@@ -290,12 +346,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return false;
                 }
 
-                dynamic doc = _wordApp.ActiveDocument;
+                dynamic doc = ActiveDoc();
                 dynamic undoRecord = _wordApp.UndoRecord;
                 undoRecord.StartCustomRecord("Office AI Chèn văn bản");
                 try
@@ -303,7 +359,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                     ClearLastHighlightInternal(doc);
                     dynamic anchorRange = !string.IsNullOrEmpty(pinId) && (bool)doc.Bookmarks.Exists(pinId)
                         ? doc.Bookmarks.Item(pinId).Range
-                        : _wordApp.Selection.Range;
+                        : GetSelection().Range;
 
                     string? fontName = SafeGetFontName(anchorRange);
                     float fontSize = SafeGetFontSize(anchorRange);
@@ -336,12 +392,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return true;
                 }
 
-                dynamic doc = _wordApp.ActiveDocument;
+                dynamic doc = ActiveDoc();
                 if ((bool)doc.Bookmarks.Exists(pinId))
                 {
                     doc.Bookmarks.Item(pinId).Delete();
@@ -362,12 +418,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return false;
                 }
 
-                dynamic doc = _wordApp.ActiveDocument;
+                dynamic doc = ActiveDoc();
                 return ClearLastHighlightInternal(doc);
             }
             catch
@@ -383,12 +439,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
         {
             try
             {
-                if ((int)_wordApp.Documents.Count == 0)
+                if (TryGetDocument() is null)
                 {
                     return false;
                 }
 
-                _wordApp.ActiveDocument.Undo(1);
+                ActiveDoc().Undo(1);
                 _lastHighlightBookmarkId = null;
                 return true;
             }
@@ -409,12 +465,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
 
         return Task.FromResult(InvokeOnUi(() =>
         {
-            if ((int)_wordApp.Documents.Count == 0)
+            if (TryGetDocument() is null)
             {
                 return new ScriptExecutionResult(false, "Chưa có tài liệu Word nào đang mở.");
             }
 
-            dynamic doc = _wordApp.ActiveDocument;
+            dynamic doc = ActiveDoc();
             dynamic undoRecord = _wordApp.UndoRecord;
             undoRecord.StartCustomRecord("Office AI Công cụ");
             var recordEnded = false;
@@ -431,7 +487,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                 }
 
                 ClearLastHighlightInternal(doc);
-                dynamic sel = _wordApp.Selection;
+                dynamic sel = GetSelection();
                 dynamic targetRange = !string.IsNullOrEmpty(pinId) && (bool)doc.Bookmarks.Exists(pinId)
                     ? doc.Bookmarks.Item(pinId).Range
                     : sel.Range;
@@ -488,7 +544,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
 
     public Task<ScriptExecutionResult> ExecuteOfficeQueryAsync(string csharpCode, string? pinId = null)
     {
-        var (script, compileError) = OfficeScriptRunner.ValidateAndCompile(csharpCode);
+        var (script, compileError) = OfficeScriptRunner.ValidateAndCompile(csharpCode, readOnlyQuery: true);
         if (script is null)
         {
             return Task.FromResult(new ScriptExecutionResult(false, compileError));
@@ -496,12 +552,12 @@ public sealed partial class WordAdapter : IOfficeAdapter
 
         return Task.FromResult(InvokeOnUi(() =>
         {
-            if ((int)_wordApp.Documents.Count == 0)
+            if (TryGetDocument() is null)
             {
                 return new ScriptExecutionResult(false, "Chưa có tài liệu Word nào đang mở.");
             }
 
-            dynamic doc = _wordApp.ActiveDocument;
+            dynamic doc = ActiveDoc();
             dynamic undoRecord = _wordApp.UndoRecord;
             undoRecord.StartCustomRecord("Office AI Truy vấn");
             var recordEnded = false;
@@ -514,7 +570,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                     doc.Bookmarks.Item(undoAnchor).Delete();
                 }
 
-                dynamic sel = _wordApp.Selection;
+                dynamic sel = GetSelection();
                 dynamic targetRange = !string.IsNullOrEmpty(pinId) && (bool)doc.Bookmarks.Exists(pinId)
                     ? doc.Bookmarks.Item(pinId).Range
                     : sel.Range;
@@ -530,7 +586,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                     Print = obj => printLog.AppendLine(Convert.ToString(obj))
                 };
 
-                var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals);
+                var retVal = OfficeScriptRunner.ExecuteCompiled(script, globals, OfficeScriptRunner.QueryTimeBudget);
                 var output = OfficeScriptRunner.FormatOutput(printLog, retVal);
                 return new ScriptExecutionResult(
                     true,
@@ -809,7 +865,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
         // Fallback: clear shading on current Word selection in case highlight bookmark was removed earlier.
         try
         {
-            dynamic selRange = _wordApp.Selection.Range;
+            dynamic selRange = GetSelection().Range;
             if (ClearRangeShading(selRange))
             {
                 cleared = true;

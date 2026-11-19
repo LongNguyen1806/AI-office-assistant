@@ -61,9 +61,10 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
         VisibleChanged += OnControlLoad;
     }
 
-    public void InitializeHost(object officeApplication)
+    /// <param name="hostWindow">The Office document window this pane is docked in; the chat works only on its document.</param>
+    public void InitializeHost(object officeApplication, object? hostWindow = null)
     {
-        var adapter = OfficeAdapterFactory.Create(officeApplication, this);
+        var adapter = OfficeAdapterFactory.Create(officeApplication, this, hostWindow);
         _hostAppName = adapter.AppType.ToString();
         _agyClient = new AgyCliClient(() => _settings.AgyExecutablePath);
         _controller = new ChatController(_agyClient, adapter, _sessionManager, _settings);
@@ -574,6 +575,10 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
         {
             _settings.DefaultModel = dm.GetString()!;
         }
+        if (root.TryGetProperty("agySandbox", out var sb) && sb.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            _settings.AgySandbox = sb.GetBoolean();
+        }
 
         _settings.DefaultEffort = string.Empty;
         _settings.Save();
@@ -678,13 +683,10 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
             }
         }
 
-        if (InvokeRequired)
+        // Always queue through the UI message loop (even from the UI thread) so stream chunks posted by the
+        // batcher's timer thread and the final streamComplete/streamError arrive in the order they were sent.
+        if (IsHandleCreated && !IsDisposed)
         {
-            if (!IsHandleCreated || IsDisposed)
-            {
-                return;
-            }
-
             try
             {
                 BeginInvoke((Action)Post);
@@ -692,7 +694,7 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
         }
-        else
+        else if (!InvokeRequired)
         {
             Post();
         }

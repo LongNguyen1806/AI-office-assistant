@@ -21,6 +21,12 @@ public sealed class AppSettings
     public int MaxUiMessages { get; set; } = 50;
     public int MaxStoredMessagesPerSession { get; set; } = 200;
 
+    /// <summary>
+    /// Runs agy with --sandbox (terminal restrictions) so a prompt-injected document cannot make the agent
+    /// run unrestricted shell commands. Can be turned off in Settings if the local agy build lacks sandbox support.
+    /// </summary>
+    public bool AgySandbox { get; set; } = true;
+
     public static string DefaultConfigFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "OfficeAiChat",

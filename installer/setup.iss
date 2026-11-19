@@ -77,6 +77,7 @@ var
   Subkeys: TArrayOfString;
   I: Integer;
   RegKey: String;
+  FindRec: TFindRec;
 begin
   Result := False;
   RegKey := 'SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App';
@@ -92,15 +93,20 @@ begin
     end;
   end;
 
-  if FileExists(ExpandConstant('{commonpf64}\dotnet\shared\Microsoft.WindowsDesktop.App\10.0.0\Microsoft.WindowsDesktop.App.deps.json')) then
+  // Fallback: look for any 10.x folder of the Desktop runtime (an older 6/8/9 runtime must NOT count).
+  if FindFirst(ExpandConstant('{commonpf64}\dotnet\shared\Microsoft.WindowsDesktop.App\10.*'), FindRec) then
   begin
-    Result := True;
-    Exit;
-  end;
-
-  if DirExists(ExpandConstant('{commonpf64}\dotnet\shared\Microsoft.WindowsDesktop.App')) then
-  begin
-    Result := True;
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+        begin
+          Result := True;
+          Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
   end;
 end;
 

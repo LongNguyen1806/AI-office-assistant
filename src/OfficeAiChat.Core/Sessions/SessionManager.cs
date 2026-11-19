@@ -25,6 +25,12 @@ public sealed class SessionManager : ISessionStore
     private readonly int _maxMessagesPerSession;
     private readonly IReadOnlyList<string> _agyRootDirectories;
     private readonly object _indexGate = new();
+    private readonly Mutex _crossProcessGate;
+
+    /// <summary>Empty sessions (opened pane, never chatted) older than this are removed by retention.</summary>
+    private static readonly TimeSpan EmptySessionMaxAge = TimeSpan.FromDays(1);
+
+    private const string UnsavedPrefix = "unsaved://";
 
     public SessionManager(
         string? sessionsDirectory = null,
@@ -57,6 +63,53 @@ public sealed class SessionManager : ISessionStore
         }
 
         Directory.CreateDirectory(_sessionsDirectory);
+
+        // Word, Excel and PowerPoint each load the add-in in their own process but share index.json,
+        // so the read-modify-write of the index is serialized across processes too.
+        var dirHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            Path.GetFullPath(_sessionsDirectory).ToUpperInvariant())))[..16];
+        _crossProcessGate = new Mutex(initiallyOwned: false, $"OfficeAiChat.Sessions.{dirHash}");
+    }
+
+    /// <summary>Holds the in-process lock and the cross-process mutex for one index operation.</summary>
+    private readonly struct IndexLock : IDisposable
+    {
+        private readonly SessionManager _owner;
+        private readonly bool _hasMutex;
+
+        public IndexLock(SessionManager owner)
+        {
+            _owner = owner;
+            Monitor.Enter(owner._indexGate);
+            try
+            {
+                _hasMutex = owner._crossProcessGate.WaitOne(TimeSpan.FromSeconds(5));
+            }
+            catch (AbandonedMutexException)
+            {
+                _hasMutex = true; // previous owner crashed; we now own it
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_hasMutex)
+            {
+                try { _owner._crossProcessGate.ReleaseMutex(); } catch { }
+            }
+
+            Monitor.Exit(_owner._indexGate);
+        }
+    }
+
+    private IndexLock EnterIndexLock() => new(this);
+
+    /// <summary>Writes via a temp file + rename so a crash mid-write never leaves a truncated session/index.</summary>
+    private static void WriteAllTextAtomic(string path, string content)
+    {
+        var tmp = path + "." + Environment.ProcessId + ".tmp";
+        File.WriteAllText(tmp, content, Encoding.UTF8);
+        File.Move(tmp, path, overwrite: true);
     }
 
     public ChatSession GetOrCreateForDocument(string documentPath, OfficeAppType appType)
@@ -65,7 +118,7 @@ public sealed class SessionManager : ISessionStore
         if (!string.IsNullOrEmpty(normalized))
         {
             SessionSummary? match;
-            lock (_indexGate)
+            using (EnterIndexLock())
             {
                 match = LoadOrRebuildIndexLocked()
                     .Where(s => s.AppType == appType
@@ -82,7 +135,7 @@ public sealed class SessionManager : ISessionStore
                     return loaded;
                 }
 
-                lock (_indexGate)
+                using (EnterIndexLock())
                 {
                     var idx = LoadOrRebuildIndexLocked();
                     if (idx.RemoveAll(s => string.Equals(s.Id, match.Id, StringComparison.Ordinal)) > 0)
@@ -117,7 +170,7 @@ public sealed class SessionManager : ISessionStore
             return null;
         }
 
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             var filePath = GetSessionFilePath(sessionId);
             if (!File.Exists(filePath))
@@ -148,7 +201,7 @@ public sealed class SessionManager : ISessionStore
         ArgumentNullException.ThrowIfNull(session);
         session.Messages ??= [];
 
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             Directory.CreateDirectory(_sessionsDirectory);
             session.LastUpdatedAt = DateTimeOffset.UtcNow;
@@ -162,7 +215,7 @@ public sealed class SessionManager : ISessionStore
 
             var filePath = GetSessionFilePath(session.Id);
             var json = JsonSerializer.Serialize(session, JsonOptions);
-            File.WriteAllText(filePath, json, Encoding.UTF8);
+            WriteAllTextAtomic(filePath, json);
             var fileSize = new FileInfo(filePath).Length;
 
             var index = LoadOrRebuildIndexLocked();
@@ -188,7 +241,7 @@ public sealed class SessionManager : ISessionStore
         string? agyConversationId;
         bool existed;
         int removed;
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             var filePath = GetSessionFilePath(sessionId);
             agyConversationId = TryReadAgyConversationIdFromFile(filePath);
@@ -224,7 +277,7 @@ public sealed class SessionManager : ISessionStore
         var agyIdsToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var count = 0;
 
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             foreach (var file in GetSessionFiles().ToList())
             {
@@ -261,7 +314,7 @@ public sealed class SessionManager : ISessionStore
         var agyIdsToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int deleted;
 
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             var ordered = LoadOrRebuildIndexLocked()
                 .OrderByDescending(s => s.LastUpdatedAt)
@@ -269,15 +322,25 @@ public sealed class SessionManager : ISessionStore
 
             var kept = new List<SessionSummary>(ordered.Count);
             deleted = 0;
-            var cutoff = DateTimeOffset.UtcNow.AddDays(-Math.Max(1, maxAgeDays));
+            var now = DateTimeOffset.UtcNow;
+            var cutoff = now.AddDays(-Math.Max(1, maxAgeDays));
+            var nonEmptyRank = 0;
 
             for (var i = 0; i < ordered.Count; i++)
             {
                 var item = ordered[i];
+                var isEmpty = item.MessageCount == 0;
                 var isExpired = maxAgeDays > 0 && item.LastUpdatedAt < cutoff;
-                var exceedsCap = maxSessionCount > 0 && i >= maxSessionCount;
 
-                if (isExpired || exceedsCap)
+                // Sessions created just by opening the pane must not push real chat history out of the cap.
+                var exceedsCap = !isEmpty && maxSessionCount > 0 && nonEmptyRank >= maxSessionCount;
+                var isStaleEmpty = isEmpty && item.LastUpdatedAt < now - EmptySessionMaxAge;
+                if (!isEmpty)
+                {
+                    nonEmptyRank++;
+                }
+
+                if (isExpired || exceedsCap || isStaleEmpty)
                 {
                     var filePath = GetSessionFilePath(item.Id);
                     var agyId = TryReadAgyConversationIdFromFile(filePath);
@@ -459,15 +522,28 @@ public sealed class SessionManager : ISessionStore
                 }
             }
 
+            // All-or-nothing: never leave agy's database half-updated (e.g. summary gone but FTS row kept).
+            if (!ExecuteSimple(db, "BEGIN IMMEDIATE;"))
+            {
+                return (true, false);
+            }
+
             var deletedSummary = ExecuteIdDelete(
                 db,
                 "DELETE FROM conversation_summaries WHERE conversation_id = ?1;",
                 idBytes);
 
+            // Optional tables may not exist in every agy version; their absence is not an error.
             _ = ExecuteIdDelete(db, "DELETE FROM conversations_fts WHERE conversation_id = ?1;", idBytes);
             _ = ExecuteIdDelete(db, "DELETE FROM conversation_parents WHERE conversation_id = ?1 OR parent_id = ?1;", idBytes);
 
-            return (false, deletedSummary > 0);
+            if (deletedSummary <= 0 || !ExecuteSimple(db, "COMMIT;"))
+            {
+                _ = ExecuteSimple(db, "ROLLBACK;");
+                return (true, false);
+            }
+
+            return (false, true);
         }
         catch
         {
@@ -478,6 +554,26 @@ public sealed class SessionManager : ISessionStore
             if (db != IntPtr.Zero)
             {
                 _ = NativeSqlite.Close(db);
+            }
+        }
+    }
+
+    private static bool ExecuteSimple(IntPtr db, string sql)
+    {
+        if (NativeSqlite.PrepareV2(db, ToUtf8Null(sql), -1, out var stmt, IntPtr.Zero) != NativeSqlite.SqliteOk)
+        {
+            return false;
+        }
+
+        try
+        {
+            return NativeSqlite.Step(stmt) == NativeSqlite.SqliteDone;
+        }
+        finally
+        {
+            if (stmt != IntPtr.Zero)
+            {
+                _ = NativeSqlite.Finalize(stmt);
             }
         }
     }
@@ -571,7 +667,7 @@ public sealed class SessionManager : ISessionStore
 
     public IReadOnlyList<SessionSummary> ListSessions()
     {
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             return LoadOrRebuildIndexLocked()
                 .OrderByDescending(s => s.LastUpdatedAt)
@@ -581,7 +677,7 @@ public sealed class SessionManager : ISessionStore
 
     public long GetTotalStorageBytes()
     {
-        lock (_indexGate)
+        using (EnterIndexLock())
         {
             return LoadOrRebuildIndexLocked().Sum(s => s.SizeBytes);
         }
@@ -644,7 +740,7 @@ public sealed class SessionManager : ISessionStore
     private void SaveIndexLocked(List<SessionSummary> index)
     {
         Directory.CreateDirectory(_sessionsDirectory);
-        File.WriteAllText(_indexFilePath, JsonSerializer.Serialize(index, JsonOptions), Encoding.UTF8);
+        WriteAllTextAtomic(_indexFilePath, JsonSerializer.Serialize(index, JsonOptions));
     }
 
     private IEnumerable<string> GetSessionFiles()
@@ -674,6 +770,12 @@ public sealed class SessionManager : ISessionStore
         if (string.IsNullOrWhiteSpace(path))
         {
             return string.Empty;
+        }
+
+        // "unsaved://Word/Document1/<id>" is an identifier, not a file path; GetFullPath would mangle it.
+        if (path.StartsWith(UnsavedPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return path.Trim();
         }
 
         try
