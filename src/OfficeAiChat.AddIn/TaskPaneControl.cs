@@ -491,7 +491,14 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
                     model,
                     batcher.Add,
                     cts.Token,
-                    effort: null);
+                    effort: null,
+                    onStatus: status =>
+                    {
+                        if (seq == Interlocked.Read(ref _activePromptSeq))
+                        {
+                            SendToUi(new UiStreamStatusMessage("streamStatus", status));
+                        }
+                    });
 
                 batcher.Flush();
                 if (seq != Interlocked.Read(ref _activePromptSeq))

@@ -1174,7 +1174,12 @@
             }
             break;
 
+          case 'streamStatus':
+            setAiStreamStatus(state.activeAiBubbleId, msg.status || '');
+            break;
+
           case 'streamComplete':
+            setAiStreamStatus(null, '');
             setGenerating(false);
             if (state.activeAiBubbleId) {
               finalizeAiBubble(
@@ -1188,6 +1193,7 @@
             break;
 
           case 'streamError':
+            setAiStreamStatus(null, '');
             setGenerating(false);
             clearActiveAiBubble(true);
             showAlert(msg.error || 'Lỗi khi gọi agy CLI.');
@@ -1367,6 +1373,35 @@
       chatMessages.appendChild(div);
       chatMessages.scrollTop = chatMessages.scrollHeight;
       return id;
+    }
+
+    // Status line inside the reply bubble while agy waits (e.g. server busy and retrying), with elapsed time.
+    const streamStatus = { timer: null, startedAt: 0, text: '', bubbleId: null };
+    function setAiStreamStatus(id, text) {
+      if (streamStatus.timer) { clearInterval(streamStatus.timer); streamStatus.timer = null; }
+      const prevEl = streamStatus.bubbleId ? document.getElementById(streamStatus.bubbleId + '_live') : null;
+      if (!text) {
+        if (prevEl && streamStatus.text) prevEl.style.display = 'none';
+        streamStatus.text = '';
+        streamStatus.bubbleId = null;
+        return;
+      }
+      const liveEl = id ? document.getElementById(id + '_live') : null;
+      if (!liveEl) return;
+      if (streamStatus.bubbleId !== id || !streamStatus.text) streamStatus.startedAt = Date.now();
+      streamStatus.text = text;
+      streamStatus.bubbleId = id;
+      const render = () => {
+        const el = document.getElementById(id + '_live');
+        if (!el) { clearInterval(streamStatus.timer); streamStatus.timer = null; return; }
+        const secs = Math.floor((Date.now() - streamStatus.startedAt) / 1000);
+        const mmss = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+        el.textContent = streamStatus.text + ' (đã chờ ' + mmss + ')';
+        el.style.display = 'inline-flex';
+      };
+      render();
+      streamStatus.timer = setInterval(render, 1000);
+      chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 
     function updateAiStreamingCard(id, fullText) {

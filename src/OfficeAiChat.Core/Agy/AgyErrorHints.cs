@@ -24,7 +24,7 @@ public static class AgyErrorHints
         if (Contains(raw, "No capacity") || (Contains(raw, "UNAVAILABLE") && Contains(raw, "503")))
         {
             return "⛔ Máy chủ Gemini đang quá tải model này (lỗi 503 phía máy chủ, không phải do hết hạn mức tài khoản). " +
-                   "Đã dừng yêu cầu ngay để bạn không phải chờ; chưa có gì được ghi vào tài liệu. " +
+                   "agy đã tự thử lại nhưng máy chủ vẫn không phản hồi, nên đã dừng yêu cầu; chưa có gì được ghi vào tài liệu. " +
                    "Phiên chat vẫn giữ nguyên — đợi vài phút rồi gửi lại yêu cầu.";
         }
 

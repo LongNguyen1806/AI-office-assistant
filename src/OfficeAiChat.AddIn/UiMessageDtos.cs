@@ -18,6 +18,9 @@ internal sealed record UiFolderUpdatedMessage(string Type, string? LinkedFolderP
 
 internal sealed record UiStreamChunkMessage(string Type, string Delta);
 
+/// <summary>Progress notice for the running reply (e.g. server busy while agy retries); empty Status clears it.</summary>
+internal sealed record UiStreamStatusMessage(string Type, string Status);
+
 internal sealed record UiStreamCompleteMessage(
     string Type,
     string FullText,

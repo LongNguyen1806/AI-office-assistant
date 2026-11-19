@@ -91,7 +91,8 @@ public sealed record AgyStreamEvent(
     string? TextDelta,
     string? ConversationId,
     string? ErrorMessage,
-    bool IsComplete);
+    bool IsComplete,
+    string? StatusMessage = null);
 
 /// <summary>
 /// Model option exposed by `agy models`.

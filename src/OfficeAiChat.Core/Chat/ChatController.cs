@@ -23,6 +23,7 @@ public sealed class ChatController
     private readonly HashSet<string> _inFlightOperations = new(StringComparer.Ordinal);
     private readonly object _cacheGate = new();
     private readonly SemaphoreSlim _turnGate = new(1, 1);
+    private Action<string>? _turnStatus; // status callback of the running turn (only set while holding _turnGate)
     private const int MaxCommittedOperationsCache = 50;
 
     public ChatSession ActiveSession { get; private set; }
@@ -104,7 +105,8 @@ public sealed class ChatController
         Action<string>? onTextDelta = null,
         CancellationToken cancellationToken = default,
         string? effort = null,
-        string? idempotencyKey = null)
+        string? idempotencyKey = null,
+        Action<string>? onStatus = null)
     {
         if (string.IsNullOrWhiteSpace(userInstruction))
         {
@@ -135,6 +137,7 @@ public sealed class ChatController
         {
             await _turnGate.WaitAsync(cancellationToken);
             gateAcquired = true;
+            _turnStatus = onStatus;
             session = ActiveSession;
             RefreshDocumentPathIfSaved(session);
             var pinSnapshot = CurrentPin;
@@ -305,6 +308,7 @@ public sealed class ChatController
         {
             if (gateAcquired)
             {
+                _turnStatus = null;
                 _turnGate.Release();
             }
 
@@ -428,6 +432,13 @@ public sealed class ChatController
             if (!string.IsNullOrEmpty(ev.ConversationId))
             {
                 session.AgyConversationId = ev.ConversationId;
+            }
+
+            if (ev.StatusMessage is not null)
+            {
+                // Progress notice (e.g. "server busy, agy is retrying"); empty clears it.
+                _turnStatus?.Invoke(ev.StatusMessage);
+                continue;
             }
 
             if (!string.IsNullOrEmpty(ev.ErrorMessage))

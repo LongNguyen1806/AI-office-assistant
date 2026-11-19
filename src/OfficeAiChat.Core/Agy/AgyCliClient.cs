@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -13,10 +14,18 @@ public sealed partial class AgyCliClient : IAgyClient
 {
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private readonly Func<string> _executablePathProvider;
+    private readonly TimeSpan _serverBusyGrace;
 
-    public AgyCliClient(Func<string> executablePathProvider)
+    /// <summary>
+    /// How long agy may keep retrying a busy server (503 "No capacity") before the add-in stops the run.
+    /// agy retries on its own and the turn often succeeds, so it is not stopped at the first error.
+    /// </summary>
+    public static readonly TimeSpan DefaultServerBusyGrace = TimeSpan.FromMinutes(5);
+
+    public AgyCliClient(Func<string> executablePathProvider, TimeSpan? serverBusyGrace = null)
     {
         _executablePathProvider = executablePathProvider;
+        _serverBusyGrace = serverBusyGrace is { } g && g > TimeSpan.Zero ? g : DefaultServerBusyGrace;
     }
 
     public async IAsyncEnumerable<AgyStreamEvent> StreamPromptAsync(
@@ -31,13 +40,18 @@ public sealed partial class AgyCliClient : IAgyClient
         }
 
         // agy reports server-side failures (e.g. 503 "No capacity") only in its log while it silently retries,
-        // so give each run its own log file and watch it to stop at once instead of waiting until timeout.
+        // so give each run its own log file and watch it: tell the user the server is busy, let agy keep
+        // retrying for up to the grace period, and stop only if it has made no progress by then.
         var runLogPath = CreateRunLogPath();
         var psi = BuildStartInfo(exePath, request, runLogPath);
         using var process = new Process { StartInfo = psi };
         using var serverErrorCts = new CancellationTokenSource();
         using var readCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, serverErrorCts.Token);
-        string? serverError = null;
+        string? serverError = null;      // set when the grace period ran out: the run is stopped
+        string? serverBusyError = null;  // set while agy is retrying a busy server
+        long lastProgressTicks = Environment.TickCount64;
+        var statusQueue = new ConcurrentQueue<string>();
+        using var statusSignal = new SemaphoreSlim(0);
 
         string? startError = null;
         try
@@ -65,30 +79,72 @@ public sealed partial class AgyCliClient : IAgyClient
             // Write the prompt concurrently with reading stdout: if agy starts streaming output before it has
             // consumed a large prompt, a sequential write-then-read would deadlock on full pipe buffers.
             var stdinTask = WritePromptAsync(process, request.Prompt, timeoutCts.Token);
+            void PostStatus(string status)
+            {
+                statusQueue.Enqueue(status);
+                try { statusSignal.Release(); } catch (ObjectDisposedException) { }
+            }
+
             _ = runLogPath is null
                 ? Task.CompletedTask
-                : WatchRunLogAsync(runLogPath, error =>
-                {
-                    serverError ??= error;
-                    try { serverErrorCts.Cancel(); } catch (ObjectDisposedException) { }
-                }, readCts.Token);
+                : WatchRunLogAsync(
+                    runLogPath,
+                    _serverBusyGrace,
+                    () => Interlocked.Read(ref lastProgressTicks),
+                    onBusy: error =>
+                    {
+                        serverBusyError = error;
+                        // The sliding activity timeout must not cut the retries short.
+                        var keepAlive = _serverBusyGrace + TimeSpan.FromSeconds(30);
+                        if (request.TimeoutSeconds > 0 && TimeSpan.FromSeconds(request.TimeoutSeconds) < keepAlive)
+                        {
+                            try { timeoutCts.CancelAfter(keepAlive); } catch (ObjectDisposedException) { }
+                        }
+
+                        PostStatus(BuildServerBusyStatus(_serverBusyGrace));
+                    },
+                    onRecovered: () =>
+                    {
+                        serverBusyError = null;
+                        PostStatus(string.Empty);
+                    },
+                    onGiveUp: error =>
+                    {
+                        serverError ??= error;
+                        try { serverErrorCts.Cancel(); } catch (ObjectDisposedException) { }
+                    },
+                    cancellationToken: readCts.Token);
 
             var streamedAnyDelta = false;
             var receivedAnyOutput = false;
+            Task<string?>? pendingRead = null;
+            Task? pendingStatus = null;
             while (!readCts.Token.IsCancellationRequested)
             {
                 string? line = null;
                 string? cancelReason = null;
+                var gotStatus = false;
                 try
                 {
-                    line = await process.StandardOutput.ReadLineAsync(readCts.Token);
+                    pendingRead ??= process.StandardOutput.ReadLineAsync(readCts.Token).AsTask();
+                    pendingStatus ??= statusSignal.WaitAsync(readCts.Token);
+                    var done = await Task.WhenAny(pendingRead, pendingStatus);
+                    if (done == pendingStatus)
+                    {
+                        await pendingStatus;
+                        pendingStatus = null;
+                        gotStatus = true;
+                    }
+                    else
+                    {
+                        line = await pendingRead;
+                        pendingRead = null;
+                    }
                 }
                 catch (OperationCanceledException)
                 {
                     TryKillProcess(process);
-                    cancelReason = serverError is not null
-                        ? BuildServerErrorReason(serverError)
-                        : BuildCancelReason(cancellationToken, request.TimeoutSeconds);
+                    cancelReason = StopReason(serverError, serverBusyError, cancellationToken, request.TimeoutSeconds);
                 }
 
                 if (cancelReason is not null)
@@ -97,10 +153,22 @@ public sealed partial class AgyCliClient : IAgyClient
                     yield break;
                 }
 
+                if (gotStatus)
+                {
+                    while (statusQueue.TryDequeue(out var status))
+                    {
+                        yield return new AgyStreamEvent(null, null, null, false, status);
+                    }
+
+                    continue;
+                }
+
                 if (line is null)
                 {
                     break;
                 }
+
+                Interlocked.Exchange(ref lastProgressTicks, Environment.TickCount64);
 
                 if (request.TimeoutSeconds > 0)
                 {
@@ -141,9 +209,7 @@ public sealed partial class AgyCliClient : IAgyClient
             if (readCts.IsCancellationRequested)
             {
                 TryKillProcess(process);
-                var reason = serverError is not null
-                    ? BuildServerErrorReason(serverError)
-                    : BuildCancelReason(cancellationToken, request.TimeoutSeconds);
+                var reason = StopReason(serverError, serverBusyError, cancellationToken, request.TimeoutSeconds);
                 yield return new AgyStreamEvent(null, null, reason, true);
                 yield break;
             }
@@ -181,7 +247,7 @@ public sealed partial class AgyCliClient : IAgyClient
     }
 
     /// <summary>
-    /// Server-side errors that agy keeps retrying silently (it only logs them). Matching any of these stops the run.
+    /// Server-side errors that agy keeps retrying silently (it only logs them). Matching one starts the grace period.
     /// </summary>
     [GeneratedRegex(@"failed \((?<err>UNAVAILABLE \(code 503\):.*?)\), retrying|(?<err>No capacity available[^\r\n)]*)", RegexOptions.IgnoreCase)]
     private static partial Regex ServerCapacityLogRegex();
@@ -198,6 +264,26 @@ public sealed partial class AgyCliClient : IAgyClient
         return match.Success ? match.Groups["err"].Value.Trim() : null;
     }
 
+    /// <summary>Status shown in the chat while agy retries a busy server.</summary>
+    public static string BuildServerBusyStatus(TimeSpan grace) =>
+        $"⏳ Máy chủ Gemini đang quá tải (503). agy đang tự thử lại — chờ tối đa {grace.TotalMinutes:0} phút rồi mới dừng. Bạn có thể bấm Dừng bất cứ lúc nào.";
+
+    private static string StopReason(string? serverError, string? serverBusyError, CancellationToken userToken, int timeoutSeconds)
+    {
+        if (serverError is not null)
+        {
+            return BuildServerErrorReason(serverError);
+        }
+
+        // Timed out while agy was still retrying a busy server: report the server error, not a plain timeout.
+        if (!userToken.IsCancellationRequested && serverBusyError is not null)
+        {
+            return BuildServerErrorReason(serverBusyError);
+        }
+
+        return BuildCancelReason(userToken, timeoutSeconds);
+    }
+
     private static string BuildServerErrorReason(string serverError)
     {
         return serverError.Contains("No capacity", StringComparison.OrdinalIgnoreCase) ||
@@ -206,55 +292,95 @@ public sealed partial class AgyCliClient : IAgyClient
             : $"UNAVAILABLE (code 503): {serverError}";
     }
 
-    /// <summary>Polls the run's log file and reports the first server capacity error (stops on cancellation).</summary>
-    private static async Task WatchRunLogAsync(string path, Action<string> onServerError, CancellationToken cancellationToken)
+    /// <summary>
+    /// Polls the run's log file. On a server capacity error it reports <paramref name="onBusy"/> and lets agy retry;
+    /// if agy produces output again it reports <paramref name="onRecovered"/>; if there is still no progress after
+    /// <paramref name="grace"/> it reports <paramref name="onGiveUp"/> and stops watching.
+    /// </summary>
+    private static async Task WatchRunLogAsync(
+        string path,
+        TimeSpan grace,
+        Func<long> lastProgressTicks,
+        Action<string> onBusy,
+        Action onRecovered,
+        Action<string> onGiveUp,
+        CancellationToken cancellationToken)
     {
         long offset = 0;
         var carry = string.Empty;
+        long? busySince = null;
+        long? lastBusyOrigin = null;
+        long? recoveredAt = null;
+        string? lastError = null;
+        var rebusyWindow = TimeSpan.FromMinutes(2);
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
 
-                string chunk;
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                var complete = string.Empty;
+                if (File.Exists(path))
                 {
-                    if (stream.Length <= offset)
+                    try
                     {
-                        continue;
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        if (stream.Length > offset)
+                        {
+                            stream.Seek(offset, SeekOrigin.Begin);
+                            using var reader = new StreamReader(stream, Utf8NoBom);
+                            var chunk = await reader.ReadToEndAsync(cancellationToken);
+                            offset = stream.Length;
+                            var text = carry + chunk;
+                            var lastNewline = text.LastIndexOf('\n');
+                            carry = lastNewline >= 0 ? text[(lastNewline + 1)..] : text;
+                            complete = lastNewline >= 0 ? text[..lastNewline] : string.Empty;
+                        }
                     }
-
-                    stream.Seek(offset, SeekOrigin.Begin);
-                    using var reader = new StreamReader(stream, Utf8NoBom);
-                    chunk = await reader.ReadToEndAsync(cancellationToken);
-                    offset = stream.Length;
+                    catch (IOException)
+                    {
+                        // Log temporarily locked; try again on the next poll.
+                    }
                 }
 
-                var text = carry + chunk;
-                var lastNewline = text.LastIndexOf('\n');
-                carry = lastNewline >= 0 ? text[(lastNewline + 1)..] : text;
-                var complete = lastNewline >= 0 ? text[..lastNewline] : string.Empty;
-
+                var now = Environment.TickCount64;
                 var error = DetectServerCapacityError(complete);
                 if (error is not null)
                 {
-                    onServerError(error);
-                    return;
+                    lastError = error;
+                    if (busySince is null)
+                    {
+                        // A new 503 shortly after a brief recovery continues the same wait instead of restarting it,
+                        // so a run that keeps failing still stops after the grace period.
+                        busySince = recoveredAt is { } r && lastBusyOrigin is { } origin &&
+                                    TimeSpan.FromMilliseconds(now - r) < rebusyWindow
+                            ? origin
+                            : now;
+                        lastBusyOrigin = busySince;
+                        onBusy(error);
+                    }
+                }
+
+                if (busySince is { } since && error is null)
+                {
+                    if (lastProgressTicks() > since && lastProgressTicks() > (recoveredAt ?? long.MinValue))
+                    {
+                        // agy got through and is working again: never stop a run that is making progress.
+                        busySince = null;
+                        recoveredAt = now;
+                        onRecovered();
+                    }
+                    else if (TimeSpan.FromMilliseconds(now - since) >= grace)
+                    {
+                        onGiveUp(lastError!);
+                        return;
+                    }
                 }
             }
         }
         catch (OperationCanceledException)
         {
             // Run finished or was stopped.
-        }
-        catch (IOException)
-        {
-            // Log temporarily locked; monitoring is best-effort.
         }
     }
 
