@@ -166,33 +166,10 @@ public sealed class ChatController
                     onTextDelta,
                     cancellationToken);
             }
-            catch (InvalidOperationException ex) when (
-                !string.IsNullOrWhiteSpace(prevConversationId) &&
-                !cancellationToken.IsCancellationRequested &&
-                IsServerCapacityError(ex.Message))
-            {
-                // A long agy conversation resends its whole history (incl. files the agent read) every turn;
-                // under load the server rejects that big request with 503 while a fresh conversation still works.
-                // Retry once in a new agy conversation, carrying a short recap of the recent chat instead.
-                session.AgyConversationId = null;
-                try
-                {
-                    fullResponse = await StreamAgyTurnAsync(
-                        session,
-                        PromptBuilder.WithRecentHistory(prompt, session.Messages),
-                        resolvedModel,
-                        normalizedEffort,
-                        onTextDelta,
-                        cancellationToken);
-                }
-                catch
-                {
-                    session.AgyConversationId = prevConversationId;
-                    throw;
-                }
-            }
             catch
             {
+                // Keep the same agy conversation on any failure (incl. 503 "No capacity"): the session continues
+                // exactly where it was once the user resends.
                 session.AgyConversationId = prevConversationId;
                 throw;
             }
@@ -326,18 +303,6 @@ public sealed class ChatController
                 _inFlightOperations.Remove(operationKey);
             }
         }
-    }
-
-    /// <summary>True for "server has no capacity for this model" (503 UNAVAILABLE), not for the user's own quota (429).</summary>
-    public static bool IsServerCapacityError(string? message)
-    {
-        if (string.IsNullOrEmpty(message))
-        {
-            return false;
-        }
-
-        return message.Contains("No capacity", StringComparison.OrdinalIgnoreCase) ||
-               (message.Contains("UNAVAILABLE", StringComparison.Ordinal) && message.Contains("503", StringComparison.Ordinal));
     }
 
     /// <summary>

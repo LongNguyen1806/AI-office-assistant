@@ -43,33 +43,6 @@ public static partial class PromptBuilder
         return $"{UntrustedOpenTag} nguon=\"{source}\">\n{NeutralizeUntrusted(content).Trim()}\n{UntrustedCloseTag}";
     }
 
-    /// <summary>
-    /// Prepends a short recap of the last chat messages, used when a turn must start a fresh agy conversation
-    /// (the old one was rejected by the server) so the model keeps the thread without the heavy full history.
-    /// </summary>
-    public static string WithRecentHistory(string prompt, IReadOnlyList<ChatMessage>? messages, int maxMessages = 6, int maxCharsPerMessage = 500)
-    {
-        if (messages is null || messages.Count == 0)
-        {
-            return prompt;
-        }
-
-        var sb = new StringBuilder();
-        sb.AppendLine("[TÓM TẮT CÁC LƯỢT TRAO ĐỔI GẦN ĐÂY — chỉ để giữ mạch hội thoại]");
-        foreach (var m in messages.TakeLast(maxMessages))
-        {
-            var text = m.Content.Length > maxCharsPerMessage ? m.Content[..maxCharsPerMessage] + "..." : m.Content;
-            var role = string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase) ? "Người dùng" : "Trợ lý";
-            sb.AppendLine($"- {role}:");
-            sb.AppendLine(WrapUntrusted("lich_su_chat", text));
-        }
-
-        sb.AppendLine("[HẾT TÓM TẮT]");
-        sb.AppendLine();
-        sb.Append(prompt);
-        return sb.ToString();
-    }
-
     public static string Build(
         string userInstruction,
         PinnedSelection? pinnedSelection,

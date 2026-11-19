@@ -23,9 +23,9 @@ public static class AgyErrorHints
 
         if (Contains(raw, "No capacity") || (Contains(raw, "UNAVAILABLE") && Contains(raw, "503")))
         {
-            return "Máy chủ Gemini đang quá tải model này (không phải do hết hạn mức tài khoản). " +
-                   "Add-in đã thử lại bằng một cuộc hội thoại agy mới nhưng vẫn bị từ chối. " +
-                   "Hãy đợi vài phút rồi gửi lại, hoặc chọn model khác trong ⚙ Cài đặt.";
+            return "⛔ Máy chủ Gemini đang quá tải model này (lỗi 503 phía máy chủ, không phải do hết hạn mức tài khoản). " +
+                   "Đã dừng yêu cầu ngay để bạn không phải chờ; chưa có gì được ghi vào tài liệu. " +
+                   "Phiên chat vẫn giữ nguyên — đợi vài phút rồi gửi lại yêu cầu.";
         }
 
         if (Contains(raw, "not recognized as a known model") || Contains(raw, "invalid model selection"))

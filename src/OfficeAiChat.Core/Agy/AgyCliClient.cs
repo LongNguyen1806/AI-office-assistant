@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using OfficeAiChat.Core.Abstractions;
 
 namespace OfficeAiChat.Core.Agy;
@@ -8,7 +9,7 @@ namespace OfficeAiChat.Core.Agy;
 /// <summary>
 /// Executes agy CLI asynchronously and streams parsed NDJSON events.
 /// </summary>
-public sealed class AgyCliClient : IAgyClient
+public sealed partial class AgyCliClient : IAgyClient
 {
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private readonly Func<string> _executablePathProvider;
@@ -29,8 +30,14 @@ public sealed class AgyCliClient : IAgyClient
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(request.TimeoutSeconds));
         }
 
-        var psi = BuildStartInfo(exePath, request);
+        // agy reports server-side failures (e.g. 503 "No capacity") only in its log while it silently retries,
+        // so give each run its own log file and watch it to stop at once instead of waiting until timeout.
+        var runLogPath = CreateRunLogPath();
+        var psi = BuildStartInfo(exePath, request, runLogPath);
         using var process = new Process { StartInfo = psi };
+        using var serverErrorCts = new CancellationTokenSource();
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, serverErrorCts.Token);
+        string? serverError = null;
 
         string? startError = null;
         try
@@ -58,21 +65,30 @@ public sealed class AgyCliClient : IAgyClient
             // Write the prompt concurrently with reading stdout: if agy starts streaming output before it has
             // consumed a large prompt, a sequential write-then-read would deadlock on full pipe buffers.
             var stdinTask = WritePromptAsync(process, request.Prompt, timeoutCts.Token);
+            _ = runLogPath is null
+                ? Task.CompletedTask
+                : WatchRunLogAsync(runLogPath, error =>
+                {
+                    serverError ??= error;
+                    try { serverErrorCts.Cancel(); } catch (ObjectDisposedException) { }
+                }, readCts.Token);
 
             var streamedAnyDelta = false;
             var receivedAnyOutput = false;
-            while (!timeoutCts.Token.IsCancellationRequested)
+            while (!readCts.Token.IsCancellationRequested)
             {
                 string? line = null;
                 string? cancelReason = null;
                 try
                 {
-                    line = await process.StandardOutput.ReadLineAsync(timeoutCts.Token);
+                    line = await process.StandardOutput.ReadLineAsync(readCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
                     TryKillProcess(process);
-                    cancelReason = BuildCancelReason(cancellationToken, request.TimeoutSeconds);
+                    cancelReason = serverError is not null
+                        ? BuildServerErrorReason(serverError)
+                        : BuildCancelReason(cancellationToken, request.TimeoutSeconds);
                 }
 
                 if (cancelReason is not null)
@@ -122,10 +138,13 @@ public sealed class AgyCliClient : IAgyClient
                 }
             }
 
-            if (timeoutCts.IsCancellationRequested)
+            if (readCts.IsCancellationRequested)
             {
                 TryKillProcess(process);
-                yield return new AgyStreamEvent(null, null, BuildCancelReason(cancellationToken, request.TimeoutSeconds), true);
+                var reason = serverError is not null
+                    ? BuildServerErrorReason(serverError)
+                    : BuildCancelReason(cancellationToken, request.TimeoutSeconds);
+                yield return new AgyStreamEvent(null, null, reason, true);
                 yield break;
             }
 
@@ -156,10 +175,139 @@ public sealed class AgyCliClient : IAgyClient
         finally
         {
             TryKillProcess(process);
+            try { serverErrorCts.Cancel(); } catch (ObjectDisposedException) { }
+            TryDeleteRunLog(runLogPath);
         }
     }
 
-    public static ProcessStartInfo BuildStartInfo(string exePath, AgyRequest request)
+    /// <summary>
+    /// Server-side errors that agy keeps retrying silently (it only logs them). Matching any of these stops the run.
+    /// </summary>
+    [GeneratedRegex(@"failed \((?<err>UNAVAILABLE \(code 503\):.*?)\), retrying|(?<err>No capacity available[^\r\n)]*)", RegexOptions.IgnoreCase)]
+    private static partial Regex ServerCapacityLogRegex();
+
+    /// <summary>Returns the server capacity error found in agy log text, or null.</summary>
+    public static string? DetectServerCapacityError(string? logText)
+    {
+        if (string.IsNullOrEmpty(logText))
+        {
+            return null;
+        }
+
+        var match = ServerCapacityLogRegex().Match(logText);
+        return match.Success ? match.Groups["err"].Value.Trim() : null;
+    }
+
+    private static string BuildServerErrorReason(string serverError)
+    {
+        return serverError.Contains("No capacity", StringComparison.OrdinalIgnoreCase) ||
+               serverError.Contains("503", StringComparison.Ordinal)
+            ? serverError
+            : $"UNAVAILABLE (code 503): {serverError}";
+    }
+
+    /// <summary>Polls the run's log file and reports the first server capacity error (stops on cancellation).</summary>
+    private static async Task WatchRunLogAsync(string path, Action<string> onServerError, CancellationToken cancellationToken)
+    {
+        long offset = 0;
+        var carry = string.Empty;
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+
+                string chunk;
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (stream.Length <= offset)
+                    {
+                        continue;
+                    }
+
+                    stream.Seek(offset, SeekOrigin.Begin);
+                    using var reader = new StreamReader(stream, Utf8NoBom);
+                    chunk = await reader.ReadToEndAsync(cancellationToken);
+                    offset = stream.Length;
+                }
+
+                var text = carry + chunk;
+                var lastNewline = text.LastIndexOf('\n');
+                carry = lastNewline >= 0 ? text[(lastNewline + 1)..] : text;
+                var complete = lastNewline >= 0 ? text[..lastNewline] : string.Empty;
+
+                var error = DetectServerCapacityError(complete);
+                if (error is not null)
+                {
+                    onServerError(error);
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Run finished or was stopped.
+        }
+        catch (IOException)
+        {
+            // Log temporarily locked; monitoring is best-effort.
+        }
+    }
+
+    private static string? CreateRunLogPath()
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "OfficeAiChat",
+                "agy-run-logs");
+            Directory.CreateDirectory(dir);
+            foreach (var old in Directory.EnumerateFiles(dir, "*.log"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(old) < DateTime.UtcNow.AddDays(-1))
+                    {
+                        File.Delete(old);
+                    }
+                }
+                catch
+                {
+                    // Still in use by a running agy.
+                }
+            }
+
+            return Path.Combine(dir, $"run-{Guid.NewGuid():N}.log");
+        }
+        catch
+        {
+            return null; // without a log file we simply cannot detect silent retries
+        }
+    }
+
+    private static void TryDeleteRunLog(string? path)
+    {
+        if (path is null)
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch
+        {
+            // agy may still hold it for a moment after being killed; old logs are pruned on the next run.
+        }
+    }
+
+    public static ProcessStartInfo BuildStartInfo(string exePath, AgyRequest request, string? logFilePath = null)
     {
         var linkedDir = ResolveLinkedDirectory(request.LinkedFolderPath);
         var workspaceDir = linkedDir ?? GetIsolatedWorkspaceDirectory();
@@ -204,6 +352,12 @@ public sealed class AgyCliClient : IAgyClient
         if (request.Sandbox)
         {
             psi.ArgumentList.Add("--sandbox");
+        }
+
+        if (!string.IsNullOrWhiteSpace(logFilePath))
+        {
+            psi.ArgumentList.Add("--log-file");
+            psi.ArgumentList.Add(logFilePath);
         }
 
         if (linkedDir is not null)
