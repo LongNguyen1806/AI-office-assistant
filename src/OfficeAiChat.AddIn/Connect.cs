@@ -262,6 +262,48 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
         }
     }
 
+    /// <summary>Narrowest pane (in CSS px of the chat UI) at which status titles and buttons still fit on one line.</summary>
+    private const int MinPaneCssWidth = 360;
+
+    private bool _enforcingWidth;
+
+    private void EnforceMinimumWidth(PaneEntry entry)
+    {
+        if (_enforcingWidth || entry.Control is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dock = entry.Pane.DockPosition;
+            if (dock is not (MsoCTPDockPosition.msoCTPDockPositionLeft or MsoCTPDockPosition.msoCTPDockPositionRight))
+            {
+                return; // top/bottom/floating panes are sized by height or by the user
+            }
+
+            var control = entry.Control;
+            var minPx = (int)Math.Ceiling(MinPaneCssWidth * control.DeviceDpi / 96.0);
+            if (control.Width <= 0 || control.Width >= minPx)
+            {
+                return;
+            }
+
+            // Pane.Width may use different units than the control's pixels; scale by the current ratio.
+            var ratio = entry.Pane.Width / (double)control.Width;
+            _enforcingWidth = true;
+            entry.Pane.Width = (int)Math.Ceiling(minPx * ratio);
+        }
+        catch
+        {
+            // Pane being closed or not yet docked.
+        }
+        finally
+        {
+            _enforcingWidth = false;
+        }
+    }
+
     /// <summary>The document window a ribbon callback belongs to (control.Context), or the active window.</summary>
     private object? ResolveWindow(IRibbonControl? control)
     {
@@ -389,6 +431,9 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                 {
                     try { _ribbonUi?.InvalidateControl("BtnToggleAiPane"); } catch { }
                 };
+
+                // Office task panes have no MinWidth: snap back if the user drags the pane narrower than the UI needs.
+                entry.Control.SizeChanged += (_, _) => EnforceMinimumWidth(entry);
             }
 
             pane.Visible = visible;

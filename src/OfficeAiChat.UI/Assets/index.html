@@ -44,6 +44,7 @@
       margin: 0;
       padding: 0;
       height: 100%;
+      min-width: 360px;
       font-family: var(--font-sans);
       color: var(--text-primary);
       background: var(--bg-sidebar);
@@ -560,6 +561,10 @@
       font-size: 11px;
       font-weight: 700;
       color: var(--text-heading);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
 
     .pastel-stars {
@@ -569,25 +574,24 @@
       flex-shrink: 0;
     }
 
-    /* Compact status strip next to the stars: blue = change pending review, green = kept (Xong). */
-    .confidence-meter-pill {
-      display: inline-block;
-      width: 38px;
-      height: 6px;
-      margin-right: 4px;
-      border-radius: 999px;
-      border: 1px solid var(--stroke-ink);
-      background: linear-gradient(90deg, #5288E8 0%, #6AC8D8 52%, #F4D371 100%);
-      transition: background 200ms ease;
-    }
-    .confidence-meter-pill.done {
-      background: linear-gradient(90deg, #6AC8D8 0%, #7DE0B8 55%, #A7F3D0 100%);
-    }
-
     .edit-status-actions {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       gap: 5px;
+    }
+    .edit-status-actions .btn-secondary { white-space: nowrap; }
+
+    /* Gentle glow on "Xong" until the user confirms, so they know it needs a click. */
+    @keyframes attention-glow {
+      0%, 100% { box-shadow: var(--shadow-pill), 0 0 0 0 rgba(68, 116, 223, 0); }
+      50% { box-shadow: var(--shadow-pill), 0 0 0 4px rgba(68, 116, 223, 0.28); filter: brightness(1.06); }
+    }
+    .btn-attention:not(:disabled) {
+      animation: attention-glow 1.6s ease-in-out infinite;
+      border-color: var(--btn-blue-bottom);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .btn-attention:not(:disabled) { animation: none; }
     }
 
     /* Escalation UI Alert */
@@ -1344,16 +1348,15 @@
             <div id="${id}_live" class="live-edit-pill" style="display:none;">Đang ghi nội dung chuẩn định dạng vào tài liệu...</div>
             <div class="edit-status-card" id="${id}_status" style="display:none;">
               <div class="confidence-header">
-                <span class="edit-status-title" id="${id}_statusTitle">✓ Đã sửa trực tiếp vào tài liệu (đã tô vàng nhẹ)</span>
+                <span class="edit-status-title" id="${id}_statusTitle">✓ Đã sửa vào tài liệu (tô vàng nhẹ)</span>
                 <div class="pastel-stars" aria-hidden="true">
-                  <span class="confidence-meter-pill" title="Trạng thái thay đổi"></span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="#B9A6EC" stroke="#454D7C" stroke-width="1.8"><polygon points="12 2 15 9 22 9 16.5 14 18.5 21 12 17 5.5 21 7.5 14 2 9 9 9"/></svg>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="#8EC5FC" stroke="#454D7C" stroke-width="1.8"><polygon points="12 2 15 9 22 9 16.5 14 18.5 21 12 17 5.5 21 7.5 14 2 9 9 9"/></svg>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="#FDE68A" stroke="#454D7C" stroke-width="1.8"><polygon points="12 2 15 9 22 9 16.5 14 18.5 21 12 17 5.5 21 7.5 14 2 9 9 9"/></svg>
                 </div>
               </div>
               <div class="edit-status-actions" id="${id}_actions">
-                <button class="btn-secondary" onclick="clearHighlightAction(this)">✓ Xong (Bỏ màu vàng)</button>
+                <button class="btn-secondary btn-attention" onclick="clearHighlightAction(this)">✓ Xong (Bỏ màu vàng)</button>
                 <button class="btn-secondary" onclick="undoLastEditAction(this)">↶ Hoàn tác (Undo)</button>
               </div>
             </div>
@@ -1406,14 +1409,12 @@
       if (autoApplied && statusEl) {
         statusEl.style.display = 'flex';
         if (appliedAction === 'history') {
-          if (titleEl) titleEl.textContent = '✓ Phiên cũ: Đã áp dụng sửa vào tài liệu';
+          if (titleEl) titleEl.textContent = '✓ Phiên cũ: đã áp dụng vào tài liệu';
           if (actionsEl) actionsEl.style.display = 'none';
-          const meter = statusEl.querySelector('.confidence-meter-pill');
-          if (meter) meter.classList.add('done');
         } else if (appliedAction === 'script') {
-          if (titleEl) titleEl.textContent = '✓ Đã thực thi công cụ & định dạng trực tiếp trên tài liệu';
+          if (titleEl) titleEl.textContent = '✓ Đã chạy công cụ trên tài liệu';
         } else if (appliedAction === 'insert') {
-          if (titleEl) titleEl.textContent = '✓ Đã chèn trực tiếp vào tài liệu (đã tô vàng nhẹ)';
+          if (titleEl) titleEl.textContent = '✓ Đã chèn vào tài liệu (tô vàng nhẹ)';
         }
       }
       chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -1490,8 +1491,6 @@
       if (card) {
         const title = card.querySelector('.edit-status-title');
         if (title) title.textContent = '✓ Đã giữ thay đổi & bỏ màu vàng';
-        const meter = card.querySelector('.confidence-meter-pill');
-        if (meter) meter.classList.add('done');
         btn.disabled = true;
       }
     };

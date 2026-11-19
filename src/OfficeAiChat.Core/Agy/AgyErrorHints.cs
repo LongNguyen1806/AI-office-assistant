@@ -21,6 +21,13 @@ public static class AgyErrorHints
             return "Không kết nối được tới máy chủ của agy (mất mạng hoặc lỗi DNS/proxy). Kiểm tra kết nối Internet rồi thử lại.";
         }
 
+        if (Contains(raw, "No capacity") || (Contains(raw, "UNAVAILABLE") && Contains(raw, "503")))
+        {
+            return "Máy chủ Gemini đang quá tải model này (không phải do hết hạn mức tài khoản). " +
+                   "Add-in đã thử lại bằng một cuộc hội thoại agy mới nhưng vẫn bị từ chối. " +
+                   "Hãy đợi vài phút rồi gửi lại, hoặc chọn model khác trong ⚙ Cài đặt.";
+        }
+
         if (Contains(raw, "not recognized as a known model") || Contains(raw, "invalid model selection"))
         {
             return "agy không tải được danh sách model, nên chưa nhận ra model đang chọn. " +
