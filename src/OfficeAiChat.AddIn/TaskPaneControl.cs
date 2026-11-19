@@ -525,7 +525,7 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
                 DiagnosticsLogger.LogError("SendPrompt error", ex);
                 if (seq == Interlocked.Read(ref _activePromptSeq))
                 {
-                    SendToUi(new UiStreamErrorMessage("streamError", ex.Message));
+                    SendToUi(new UiStreamErrorMessage("streamError", AgyErrorHints.Explain(ex.Message)));
                 }
             }
         }

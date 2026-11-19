@@ -101,3 +101,24 @@ public sealed class StreamJsonParserTests
         Assert.True(ev.IsComplete);
     }
 }
+
+public sealed class AgyErrorHintsTests
+{
+    [Xunit.Theory]
+    [Xunit.InlineData("invalid model selection (--model \"gemini-3.8-flash-medium\" --effort \"\"): model gemini-3.8-flash-medium is not recognized as a known model or custom model in settings", "danh sách model")]
+    [Xunit.InlineData("dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host", "Internet")]
+    [Xunit.InlineData("error getting token source: You are not logged into Antigravity.", "đăng nhập")]
+    public void Explain_KnownAgyErrors_AddVietnameseHintAndKeepDetails(string raw, string expectedHint)
+    {
+        var text = OfficeAiChat.Core.Agy.AgyErrorHints.Explain(raw);
+
+        Xunit.Assert.Contains(expectedHint, text);
+        Xunit.Assert.Contains(raw, text);
+    }
+
+    [Xunit.Fact]
+    public void Explain_UnknownError_IsReturnedUnchanged()
+    {
+        Xunit.Assert.Equal("something else", OfficeAiChat.Core.Agy.AgyErrorHints.Explain("something else"));
+    }
+}
