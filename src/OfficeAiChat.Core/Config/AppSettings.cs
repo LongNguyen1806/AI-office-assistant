@@ -22,10 +22,10 @@ public sealed class AppSettings
     public int MaxStoredMessagesPerSession { get; set; } = 200;
 
     /// <summary>
-    /// Runs agy with --sandbox (terminal restrictions) so a prompt-injected document cannot make the agent
-    /// run unrestricted shell commands. Can be turned off in Settings if the local agy build lacks sandbox support.
+    /// Runs agy with --sandbox (terminal restrictions). Off by default so the agent has full tool access
+    /// (run commands, create and run scripts); can be turned on in Settings.
     /// </summary>
-    public bool AgySandbox { get; set; } = true;
+    public bool AgySandbox { get; set; }
 
     /// <summary>Copies every setting from <paramref name="other"/> (used to pick up changes saved by another Office app).</summary>
     public void CopyFrom(AppSettings other)

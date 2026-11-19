@@ -1090,8 +1090,8 @@
       </div>
       <div class="form-row">
         <label style="display:flex; flex-direction:row; align-items:center; gap:8px; cursor:pointer;">
-          <input id="agySandboxInput" type="checkbox" checked style="width:16px; height:16px; flex:0 0 auto; margin:0; padding:0;" />
-          <span>Chạy agy trong sandbox (khuyến nghị, hạn chế lệnh terminal)</span>
+          <input id="agySandboxInput" type="checkbox" style="width:16px; height:16px; flex:0 0 auto; margin:0; padding:0;" />
+          <span>Chạy agy trong sandbox (hạn chế lệnh terminal của AI)</span>
         </label>
       </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
@@ -1222,7 +1222,7 @@
       document.getElementById('agyPathInput').value = s.agyExecutablePath || '';
       document.getElementById('timeoutInput').value = s.timeoutSeconds || 300;
       document.getElementById('retentionDaysInput').value = s.retentionMaxDays || 30;
-      document.getElementById('agySandboxInput').checked = s.agySandbox !== false;
+      document.getElementById('agySandboxInput').checked = s.agySandbox === true;
       if (s.defaultModel) {
         ensureModelOptionExists(s.defaultModel, s.defaultModel);
         document.getElementById('modelSelect').value = s.defaultModel;
