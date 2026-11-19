@@ -276,15 +276,9 @@ public sealed class ChatControllerTests : IDisposable
     }
 
     [Fact]
-    public void PromptBuilder_ForExcel_IncludesExcelComApiAndQueryGuidance()
+    public void PromptBuilder_ExcelRules_IncludeExcelComApiAndQueryGuidance()
     {
-        var prompt = PromptBuilder.Build(
-            "Kiểm tra biểu đồ",
-            pinnedSelection: null,
-            linkedFolderPath: null,
-            useLinkedFolder: false,
-            documentContext: "Workbook: test.xlsx",
-            appType: OfficeAppType.Excel);
+        var prompt = PromptBuilder.BuildRules(OfficeAppType.Excel);
 
         Assert.Contains("ChartObjects", prompt);
         Assert.Contains("SeriesCollection", prompt);

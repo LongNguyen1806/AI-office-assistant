@@ -308,12 +308,14 @@ public sealed class SessionManagerTests : IDisposable
         Directory.CreateDirectory(agyRoot);
 
         var orphanOld = Guid.NewGuid().ToString("D");     // add-in conversation nobody references -> purge
+        var orphanNewMarker = Guid.NewGuid().ToString("D"); // same, started after rules moved to GEMINI.md -> purge
         var referenced = Guid.NewGuid().ToString("D");    // still used by a remaining session -> keep
         var orphanRecent = Guid.NewGuid().ToString("D");  // touched 1 min ago (turn may be running) -> keep
         var userOwn = Guid.NewGuid().ToString("D");       // user's own CLI chat -> never touched
         var deletedSessionConv = Guid.NewGuid().ToString("D");
 
         const string officePrompt = "Bạn là trợ lý soạn thảo và tự động hóa Microsoft Office chuyên nghiệp (tiếng Việt).";
+        const string markerPrompt = "[Office AI · Word] [YÊU CẦU NGƯỜI DÙNG] Tóm tắt";
         var old = DateTimeOffset.UtcNow.AddHours(-3).ToString("yyyy-MM-dd HH:mm:ss.fffffffzzz");
         var recent = DateTimeOffset.UtcNow.AddMinutes(-1).ToString("yyyy-MM-dd HH:mm:ss.fffffffzzz");
         var dbPath = Path.Combine(agyRoot, "conversation_summaries.db");
@@ -325,7 +327,7 @@ public sealed class SessionManagerTests : IDisposable
             TestSqlite.ExecSimple(db, "CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);");
             foreach (var (id, preview, time) in new[]
                      {
-                         (orphanOld, officePrompt, old), (referenced, officePrompt, old), (orphanRecent, officePrompt, recent),
+                         (orphanOld, officePrompt, old), (orphanNewMarker, markerPrompt, old), (referenced, officePrompt, old), (orphanRecent, officePrompt, recent),
                          (userOwn, "Code review for my project", old), (deletedSessionConv, officePrompt, old)
                      })
             {
@@ -349,6 +351,7 @@ public sealed class SessionManagerTests : IDisposable
 
         Assert.False(SummaryRowExists(dbPath, deletedSessionConv));
         Assert.False(SummaryRowExists(dbPath, orphanOld));
+        Assert.False(SummaryRowExists(dbPath, orphanNewMarker));
         Assert.True(SummaryRowExists(dbPath, referenced));
         Assert.True(SummaryRowExists(dbPath, orphanRecent));
         Assert.True(SummaryRowExists(dbPath, userOwn));

@@ -13,7 +13,19 @@ namespace OfficeAiChat.Core.Sessions;
 /// </summary>
 public sealed class SessionManager : ISessionStore
 {
-    private const string OfficeAiPromptPrefix = "Bạn là trợ lý soạn thảo";
+    // First words of an Office AI chat message as agy stores them in a conversation's preview/title:
+    // the per-turn marker (rules live in GEMINI.md) and the opening line of the older all-in-one prompt.
+    private static readonly string[] OfficeAiPromptPrefixes =
+    [
+        OfficeAiChat.Core.Prompts.PromptBuilder.OfficePromptMarker,
+        OfficeAiChat.Core.Prompts.PromptBuilder.LegacyPromptPrefix
+    ];
+
+    private static bool IsOfficeAiText(string text)
+    {
+        var trimmed = text.TrimStart();
+        return OfficeAiPromptPrefixes.Any(p => trimmed.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -341,8 +353,7 @@ public sealed class SessionManager : ISessionStore
                     var id = ReadColumnUtf8(stmt, 0);
                     var preview = ReadColumnUtf8(stmt, 1);
                     var title = ReadColumnUtf8(stmt, 2);
-                    var isOffice = preview.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase)
-                                   || title.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase);
+                    var isOffice = IsOfficeAiText(preview) || IsOfficeAiText(title);
                     if (!isOffice || !Guid.TryParseExact(id.Trim(), "D", out _))
                     {
                         continue;
@@ -617,9 +628,7 @@ public sealed class SessionManager : ISessionStore
 
                 var preview = ReadColumnUtf8(checkStmt, 0);
                 var title = ReadColumnUtf8(checkStmt, 1);
-                var isOfficeConversation =
-                    preview.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase)
-                    || title.StartsWith(OfficeAiPromptPrefix, StringComparison.OrdinalIgnoreCase);
+                var isOfficeConversation = IsOfficeAiText(preview) || IsOfficeAiText(title);
 
                 if (!isOfficeConversation)
                 {

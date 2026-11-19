@@ -307,10 +307,20 @@ public sealed partial class AgyCliClient : IAgyClient
         }
     }
 
-    public static ProcessStartInfo BuildStartInfo(string exePath, AgyRequest request, string? logFilePath = null)
+    public static ProcessStartInfo BuildStartInfo(
+        string exePath,
+        AgyRequest request,
+        string? logFilePath = null,
+        string? workspaceRoot = null)
     {
         var linkedDir = ResolveLinkedDirectory(request.LinkedFolderPath);
-        var workspaceDir = linkedDir ?? GetIsolatedWorkspaceDirectory();
+
+        // With rules, agy always runs in the add-in's own per-app workspace so it loads that GEMINI.md into the
+        // system prompt (never a global rule, and never a file in the user's folder). The linked folder is
+        // reachable through --add-dir only.
+        var workspaceDir = !string.IsNullOrWhiteSpace(request.Rules)
+            ? EnsureRulesWorkspace(workspaceRoot ?? GetIsolatedWorkspaceDirectory(), request.RulesProfile, request.Rules)
+            : linkedDir ?? workspaceRoot ?? GetIsolatedWorkspaceDirectory();
 
         var psi = new ProcessStartInfo
         {
@@ -494,6 +504,58 @@ public sealed partial class AgyCliClient : IAgyClient
         }
 
         return null;
+    }
+
+    public const string RulesFileName = "GEMINI.md";
+
+    /// <summary>
+    /// Creates &lt;root&gt;/&lt;profile&gt;/GEMINI.md with the given rules and returns that folder.
+    /// The file is rewritten whenever its content differs, so an edited or stale copy is restored on the next run.
+    /// </summary>
+    public static string EnsureRulesWorkspace(string root, string? profile, string rules)
+    {
+        var dir = Path.Combine(root, SanitizeProfile(profile));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, RulesFileName);
+
+        try
+        {
+            if (File.Exists(path) && string.Equals(File.ReadAllText(path, Utf8NoBom), rules, StringComparison.Ordinal))
+            {
+                return dir;
+            }
+
+            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, rules, Utf8NoBom);
+            try
+            {
+                File.Move(tmp, path, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tmp))
+                {
+                    File.Delete(tmp);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Another Office window is writing the same rules at this moment; its copy is just as good.
+            if (!File.Exists(path))
+            {
+                throw;
+            }
+        }
+
+        return dir;
+    }
+
+    private static string SanitizeProfile(string? profile)
+    {
+        var clean = new string((profile ?? string.Empty).Trim().ToLowerInvariant()
+            .Where(c => c is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-').ToArray());
+        return clean.Length == 0 ? "default" : clean;
     }
 
     private static string GetIsolatedWorkspaceDirectory()

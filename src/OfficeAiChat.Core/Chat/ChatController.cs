@@ -417,7 +417,9 @@ public sealed class ChatController
             UseLinkedFolder ? session.LinkedFolderPath : null,
             _settings.TimeoutSeconds,
             effort,
-            _settings.AgySandbox);
+            _settings.AgySandbox,
+            PromptBuilder.BuildRules(_officeAdapter.AppType),
+            PromptBuilder.RulesProfile(_officeAdapter.AppType));
 
         var sb = new StringBuilder();
         var receivedDelta = false;

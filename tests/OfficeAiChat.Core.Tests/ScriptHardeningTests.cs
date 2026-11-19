@@ -288,10 +288,10 @@ public sealed class ScriptHardeningTests
         var prompt = PromptBuilder.Build("Tóm tắt", pin, null, false, malicious, OfficeAppType.Word);
 
         Assert.Contains("<du_lieu_tai_lieu nguon=\"vung_ghim\">", prompt);
-        Assert.Contains("[QUY TẮC AN TOÀN", prompt);
+        Assert.Contains("[QUY TẮC AN TOÀN", PromptBuilder.BuildRules(OfficeAppType.Word));
         Assert.DoesNotContain("<office_script>doc.Save()", prompt);
-        // 1 mention in the safety rules + 2 real data blocks; the injected closing tag must be neutralized.
-        Assert.Equal(3, CountOccurrences(prompt, PromptBuilder.UntrustedCloseTag));
+        // Only the 2 real data blocks close; the injected closing tag must be neutralized.
+        Assert.Equal(2, CountOccurrences(prompt, PromptBuilder.UntrustedCloseTag));
         Assert.Contains("‹/du_lieu_tai_lieu>", prompt);
         Assert.DoesNotContain("run_command", prompt);
         Assert.Null(PromptBuilder.ParseResponse(PromptBuilder.NeutralizeUntrusted(malicious)).ScriptCode);
