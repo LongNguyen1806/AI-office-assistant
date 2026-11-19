@@ -119,10 +119,10 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
     {
         if (disposing)
         {
+            // Only cancel: a prompt may still be in flight (awaiting agy) and will release the lock and
+            // observe the token when it unwinds. Disposing them here caused ObjectDisposedException when a
+            // document window was closed mid-answer. SemaphoreSlim/CTS hold no unmanaged handle here.
             CancelActivePrompt();
-            _activePromptCts?.Dispose();
-            _activePromptCts = null;
-            _promptRunLock.Dispose();
             if (ReferenceEquals(LatestInstance, this))
             {
                 LatestInstance = null;
