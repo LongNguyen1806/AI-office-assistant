@@ -1396,7 +1396,7 @@
         if (!el) { clearInterval(streamStatus.timer); streamStatus.timer = null; return; }
         const secs = Math.floor((Date.now() - streamStatus.startedAt) / 1000);
         const mmss = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
-        el.textContent = streamStatus.text + ' (đã chờ ' + mmss + ')';
+        el.textContent = streamStatus.text + (streamStatus.text.startsWith('⏳') ? ' (đã chờ ' + mmss + ')' : ' · ' + mmss);
         el.style.display = 'inline-flex';
       };
       render();

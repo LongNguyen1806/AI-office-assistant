@@ -27,6 +27,12 @@ public sealed class AppSettings
     /// </summary>
     public bool AgySandbox { get; set; }
 
+    /// <summary>
+    /// One request = one agent turn: agy runs as a long-lived ACP agent and edits the open document through the
+    /// add-in's MCP tools. When false (or when agy ACP cannot start) the older tag flow is used.
+    /// </summary>
+    public bool UseAgentTools { get; set; } = true;
+
     /// <summary>Copies every setting from <paramref name="other"/> (used to pick up changes saved by another Office app).</summary>
     public void CopyFrom(AppSettings other)
     {
@@ -40,6 +46,7 @@ public sealed class AppSettings
         MaxUiMessages = other.MaxUiMessages;
         MaxStoredMessagesPerSession = other.MaxStoredMessagesPerSession;
         AgySandbox = other.AgySandbox;
+        UseAgentTools = other.UseAgentTools;
     }
 
     /// <summary>

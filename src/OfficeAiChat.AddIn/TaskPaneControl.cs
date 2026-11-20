@@ -60,6 +60,8 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
     private readonly SemaphoreSlim _promptRunLock = new(1, 1);
     private AgyCliClient? _agyClient;
     private ChatController? _controller;
+    private OfficeAiChat.Core.Acp.AgyAcpRunner? _agentRunner;
+    private OfficeAiChat.Core.Mcp.McpHttpServer? _toolServer;
     private CancellationTokenSource? _activePromptCts;
     private long _activePromptSeq;
     private bool _webViewReady;
@@ -87,6 +89,23 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
         _hostAppName = adapter.AppType.ToString();
         _agyClient = new AgyCliClient(() => _settings.AgyExecutablePath);
         _controller = new ChatController(_agyClient, adapter, _sessionManager, _settings);
+
+        // One request = one agent turn: a long-lived `agy acp` for this pane, editing this pane's document
+        // through Office tools served on a private loopback MCP endpoint.
+        try
+        {
+            var tools = new OfficeAiChat.Core.Mcp.OfficeMcpTools(adapter);
+            _toolServer = new OfficeAiChat.Core.Mcp.McpHttpServer(OfficeAiChat.Core.Mcp.OfficeMcpTools.ServerName, tools.Tools);
+            _toolServer.Start();
+            _agentRunner = new OfficeAiChat.Core.Acp.AgyAcpRunner(() => _settings.AgyExecutablePath);
+            var server = _toolServer;
+            _controller.UseAgent(_agentRunner, tools, () => new OfficeAiChat.Core.Acp.McpServerEndpoint(server.ServerName, server.Url, server.Token));
+        }
+        catch (Exception ex)
+        {
+            // Keep the pane usable with the tag flow if the local tool server cannot start.
+            DiagnosticsLogger.LogError("Agent tools unavailable", ex);
+        }
 
         if (_webViewReady)
         {
@@ -123,6 +142,16 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
             // observe the token when it unwinds. Disposing them here caused ObjectDisposedException when a
             // document window was closed mid-answer. SemaphoreSlim/CTS hold no unmanaged handle here.
             CancelActivePrompt();
+            var runner = _agentRunner;
+            var server = _toolServer;
+            _agentRunner = null;
+            _toolServer = null;
+            _ = Task.Run(async () =>
+            {
+                // Stop this pane's agy process and tool server (never leave agy running after the window closes).
+                try { if (runner is not null) await runner.DisposeAsync(); } catch { }
+                try { if (server is not null) await server.DisposeAsync(); } catch { }
+            });
             if (ReferenceEquals(LatestInstance, this))
             {
                 LatestInstance = null;

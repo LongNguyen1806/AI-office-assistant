@@ -1,5 +1,8 @@
 namespace OfficeAiChat.Core.Acp;
 
+/// <summary>The agent process could not be started at all (e.g. agy without ACP); the add-in falls back to tags.</summary>
+public sealed class AgentUnavailableException(string message, Exception? inner = null) : InvalidOperationException(message, inner);
+
 /// <summary>An MCP server the agent should connect to for this session (the add-in's Office tools).</summary>
 public sealed record McpServerEndpoint(string Name, string Url, string BearerToken);
 

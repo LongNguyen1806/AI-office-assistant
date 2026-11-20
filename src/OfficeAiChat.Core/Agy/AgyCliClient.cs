@@ -608,7 +608,7 @@ public sealed partial class AgyCliClient : IAgyClient
             : $"Quá thời gian chờ ({timeoutSeconds}s).";
     }
 
-    private static string? ResolveLinkedDirectory(string? linkedPath)
+    public static string? ResolveLinkedDirectory(string? linkedPath)
     {
         if (string.IsNullOrWhiteSpace(linkedPath))
         {
@@ -749,7 +749,7 @@ public sealed partial class AgyCliClient : IAgyClient
         return clean.Length == 0 ? "default" : clean;
     }
 
-    private static string GetIsolatedWorkspaceDirectory()
+    public static string GetIsolatedWorkspaceDirectory()
     {
         var dir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

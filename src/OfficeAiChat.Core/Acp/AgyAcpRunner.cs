@@ -124,7 +124,7 @@ public sealed class AgyAcpRunner : IAgentRunner
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException($"Không khởi chạy được agy ({psi.FileName}): {ex.Message}", ex);
+                throw new AgentUnavailableException($"Không khởi chạy được agy ({psi.FileName}): {ex.Message}", ex);
             }
 
             _stderr.Clear();
@@ -167,7 +167,7 @@ public sealed class AgyAcpRunner : IAgentRunner
         {
             var detail = StderrText();
             await StopProcessAsync().ConfigureAwait(false);
-            throw new InvalidOperationException(
+            throw new AgentUnavailableException(
                 $"agy ACP không khởi động được: {ex.Message}{(detail.Length > 0 ? "\n" + detail : string.Empty)}", ex);
         }
     }

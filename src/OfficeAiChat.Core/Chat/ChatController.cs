@@ -1,6 +1,9 @@
 using System.Text;
 using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Acp;
+using OfficeAiChat.Core.Agy;
 using OfficeAiChat.Core.Config;
+using OfficeAiChat.Core.Mcp;
 using OfficeAiChat.Core.Prompts;
 
 namespace OfficeAiChat.Core.Chat;
@@ -25,6 +28,11 @@ public sealed class ChatController
     private readonly object _cacheGate = new();
     private readonly SemaphoreSlim _turnGate = new(1, 1);
     private Action<string>? _turnStatus; // status callback of the running turn (only set while holding _turnGate)
+    private IAgentRunner? _agent;
+    private OfficeMcpTools? _agentTools;
+    private Func<McpServerEndpoint>? _agentEndpoint;
+    private bool _agentUnavailable;
+    private int _lastTurnUndoSteps = 1;
     private const int MaxCommittedOperationsCache = 50;
 
     public ChatSession ActiveSession { get; private set; }
@@ -45,6 +53,21 @@ public sealed class ChatController
         var docPath = _officeAdapter.GetActiveDocumentPath();
         ActiveSession = _sessionStore.GetOrCreateForDocument(docPath, _officeAdapter.AppType);
     }
+
+    /// <summary>
+    /// Switches to "one request = one agent turn": the long-lived agent edits the document itself through
+    /// <paramref name="tools"/>, which the pane serves over MCP at <paramref name="endpoint"/>.
+    /// </summary>
+    public void UseAgent(IAgentRunner runner, OfficeMcpTools tools, Func<McpServerEndpoint> endpoint)
+    {
+        _agent = runner;
+        _agentTools = tools;
+        _agentEndpoint = endpoint;
+        _agentUnavailable = false;
+    }
+
+    /// <summary>True when requests currently run as agent turns with Office tools.</summary>
+    public bool AgentModeActive => _agent is not null && _settings.UseAgentTools && !_agentUnavailable;
 
     /// <summary>
     /// Explicitly captures and pins the current Office selection. Never called implicitly on cursor move.
@@ -158,6 +181,24 @@ public sealed class ChatController
             var resolvedModel = model ?? _settings.DefaultModel;
             var resolvedEffort = effort ?? _settings.DefaultEffort;
             var normalizedEffort = string.IsNullOrWhiteSpace(resolvedEffort) ? null : resolvedEffort;
+
+            if (AgentModeActive)
+            {
+                try
+                {
+                    var agentResult = await RunAgentTurnAsync(
+                        session, userInstruction, prompt, pinSnapshot, resolvedModel, onTextDelta, onStatus, cancellationToken);
+                    return Commit(agentResult);
+                }
+                catch (AgentUnavailableException)
+                {
+                    // agy without ACP support (or it failed to start): keep working with the tag flow below.
+                    _agentUnavailable = true;
+                    onStatus?.Invoke("Không khởi động được chế độ công cụ của agy, chuyển sang chế độ dự phòng.");
+                }
+            }
+
+            _lastTurnUndoSteps = 1;
 
             string fullResponse;
             try
@@ -283,8 +324,11 @@ public sealed class ChatController
                 }
             }
 
-            var finalResult = new SendMessageResult(fullResponse, explanationText, autoApplied, appliedAction);
-            if (autoApplied || hasExplicitKey)
+            return Commit(new SendMessageResult(fullResponse, explanationText, autoApplied, appliedAction));
+
+            SendMessageResult Commit(SendMessageResult finalResult)
+            {
+            if (finalResult.AutoApplied || hasExplicitKey)
             {
                 lock (_cacheGate)
                 {
@@ -304,6 +348,7 @@ public sealed class ChatController
             }
 
             return finalResult;
+            }
         }
         finally
         {
@@ -507,7 +552,118 @@ public sealed class ChatController
 
     public Task<bool> ClearLastHighlightAsync() => _officeAdapter.ClearLastHighlightAsync();
 
-    public Task<bool> UndoLastEditAsync() => _officeAdapter.UndoLastActionAsync();
+    /// <summary>Undoes everything the last request changed (an agent turn may have edited the document several times).</summary>
+    public async Task<bool> UndoLastEditAsync()
+    {
+        var steps = Math.Max(1, _lastTurnUndoSteps);
+        _lastTurnUndoSteps = 1;
+        var allUndone = true;
+        for (var i = 0; i < steps; i++)
+        {
+            allUndone &= await _officeAdapter.UndoLastActionAsync();
+        }
+
+        return allUndone;
+    }
+
+    private async Task<SendMessageResult> RunAgentTurnAsync(
+        ChatSession session,
+        string userInstruction,
+        string prompt,
+        PinnedSelection? pinSnapshot,
+        string model,
+        Action<string>? onTextDelta,
+        Action<string>? onStatus,
+        CancellationToken cancellationToken)
+    {
+        var appType = _officeAdapter.AppType;
+        var workspace = AgyCliClient.EnsureWorkspace(
+            AgyCliClient.GetIsolatedWorkspaceDirectory(),
+            PromptBuilder.RulesProfile(appType),
+            PromptBuilder.BuildWorkspaceFiles(appType, toolMode: true));
+        var linkedDir = AgyCliClient.ResolveLinkedDirectory(UseLinkedFolder ? session.LinkedFolderPath : null);
+
+        var request = new AgentTurnRequest(
+            prompt,
+            model,
+            session.AgyConversationId,
+            workspace,
+            linkedDir,
+            _settings.AgySandbox,
+            _agentEndpoint!(),
+            _settings.TimeoutSeconds);
+
+        void OnEvent(AgentEvent ev)
+        {
+            switch (ev.Kind)
+            {
+                case AgentEventKind.TextDelta:
+                    onTextDelta?.Invoke(ev.Text);
+                    break;
+                case AgentEventKind.ToolStarted:
+                    onStatus?.Invoke(DescribeTool(ev.Text));
+                    break;
+                case AgentEventKind.Status:
+                    onStatus?.Invoke(ev.Text);
+                    break;
+                case AgentEventKind.SessionReady:
+                    if (!string.Equals(session.AgyConversationId, ev.Text, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Persist right away so deleting this session also deletes the agy conversation,
+                        // even when the turn fails afterwards.
+                        _sessionStore.RecordCreatedAgyConversation(ev.Text);
+                        session.AgyConversationId = ev.Text;
+                        try { _sessionStore.SaveSession(session); } catch { }
+                    }
+
+                    break;
+            }
+        }
+
+        _agentTools!.BeginTurn(pinSnapshot);
+        AgentTurnResult result;
+        OfficeTurnSummary summary;
+        try
+        {
+            result = await _agent!.RunTurnAsync(request, OnEvent, cancellationToken);
+        }
+        finally
+        {
+            summary = _agentTools.EndTurn();
+            _lastTurnUndoSteps = Math.Max(1, summary.EditCount);
+            onStatus?.Invoke(string.Empty);
+        }
+
+        var answer = result.Text.Trim();
+        var explanation = answer.Length > 0
+            ? answer
+            : summary.EditCount > 0 ? "Đã sửa tài liệu." : "AI không trả lời gì.";
+        var autoApplied = summary.EditCount > 0;
+        var appliedAction = !autoApplied
+            ? null
+            : summary.LastAction is "replace" or "insert" && summary.EditCount == 1 ? summary.LastAction : "script";
+
+        session.Messages.Add(new ChatMessage("user", userInstruction.Trim(), DateTimeOffset.UtcNow, pinSnapshot?.Text));
+        session.Messages.Add(new ChatMessage("assistant", answer, DateTimeOffset.UtcNow));
+        _sessionStore.SaveSession(session);
+
+        if (autoApplied && CurrentPin is not null && CurrentPin.PinId == pinSnapshot?.PinId)
+        {
+            await UnpinAsync();
+        }
+
+        return new SendMessageResult(answer, explanation, autoApplied, appliedAction);
+    }
+
+    /// <summary>Plain-language status for a tool the agent started.</summary>
+    internal static string DescribeTool(string title)
+    {
+        if (title.Contains("office_read_document", StringComparison.OrdinalIgnoreCase)) return "Đang đọc tài liệu…";
+        if (title.Contains("office_query", StringComparison.OrdinalIgnoreCase)) return "Đang tra cứu dữ liệu trong tài liệu…";
+        if (title.Contains("office_run_script", StringComparison.OrdinalIgnoreCase)) return "Đang sửa tài liệu…";
+        if (title.Contains("office_edit_text", StringComparison.OrdinalIgnoreCase)) return "Đang ghi nội dung vào tài liệu…";
+        return $"Đang dùng công cụ: {title}";
+    }
 
     public void StartNewSession()
     {
