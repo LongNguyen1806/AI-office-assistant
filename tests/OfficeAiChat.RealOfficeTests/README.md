@@ -21,7 +21,8 @@ Options:
 |---|---|
 | `<folder>` | Add-in build folder to test (default `src\OfficeAiChat.AddIn\bin\Release\net10.0-windows`; the installed folder `%LOCALAPPDATA%\Programs\OfficeAiChat` also works) |
 | `--app=excel` / `--app=word` / `--app=powerpoint` | Only these apps (repeatable); `--app=none` runs no app scenarios |
-| `--e2e` | Full chat turns with the real agy CLI and Excel (uses the agy login and quota; the temporary sessions and their agy conversations are deleted afterwards) |
+| `--e2e` | Full chat turns with the real agy CLI and Excel (uses the agy login and quota; the temporary sessions and their agy conversations are deleted afterwards). Runs in agent mode (`agy acp` + the add-in's Office MCP tools, one turn per request) and prints time, agy starts and token usage per request |
+| `--legacy` | With `--e2e`: use the older tag flow instead of agent mode (for comparison) |
 | `--acf-folder=PATH` | With `--e2e`: copies the `.acf` files of PATH to a temp folder and asks the AI to import one sheet per file |
 
 Exit code 0 means every scenario passed.
@@ -41,4 +42,8 @@ Exit code 0 means every scenario passed.
 | E13 | Infinite loop is stopped by the time budget |
 | E14, W09, P07 | Two documents open: the pane bound to A edits and undoes only A, while the user looks at B |
 | E15 | The hidden undo workbook never becomes active nor shows in the context |
-| X01–X02 | End-to-end with the real AI (`--e2e`) |
+| E16–E17 | Web data connections (`URL;`) are blocked, local `TEXT;` import is allowed |
+| E18 | `ReadLinkedFile` imports a file of the linked folder; files outside it are refused |
+| X01–X02 | End-to-end with the real AI (`--e2e`): new sheet with values; one sheet per `.acf` file |
+| A01 | Low-level ACP + MCP: the agent reads, edits and verifies A1 in one turn with one agy start |
+| X03–X04 | Deleting the test sessions deletes their agy conversations, and no other agy conversation of the user disappears |

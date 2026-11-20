@@ -93,6 +93,8 @@ public sealed class ExcelAdapter : IOfficeAdapter
         _boundWindow = boundWindow;
     }
 
+    public string? LinkedFolder { get; set; }
+
     public OfficeAppType AppType => OfficeAppType.Excel;
 
     /// <summary>The workbook this adapter works on, or null when it is closed / none is open.</summary>
@@ -831,6 +833,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
                 var globals = new OfficeScriptGlobals
                 {
+                    LinkedFolder = LinkedFolder,
                     app = _excelApp,
                     doc = wb,
                     selection = selectionObj,
@@ -938,6 +941,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
                 var globals = new OfficeScriptGlobals
                 {
+                    LinkedFolder = LinkedFolder,
                     app = _excelApp,
                     doc = wb,
                     selection = selectionObj,

@@ -66,6 +66,8 @@ public sealed class PowerPointAdapter : IOfficeAdapter
 
     private dynamic Pres() => Win().Presentation;
 
+    public string? LinkedFolder { get; set; }
+
     public OfficeAppType AppType => OfficeAppType.PowerPoint;
 
     public string GetActiveDocumentPath()
@@ -435,6 +437,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 var printLog = new StringBuilder();
                 var globals = new OfficeScriptGlobals
                 {
+                    LinkedFolder = LinkedFolder,
                     app = _pptApp,
                     doc = pres,
                     selection = selObj,
@@ -520,6 +523,7 @@ public sealed class PowerPointAdapter : IOfficeAdapter
                 var printLog = new StringBuilder();
                 var globals = new OfficeScriptGlobals
                 {
+                    LinkedFolder = LinkedFolder,
                     app = _pptApp,
                     doc = pres,
                     selection = selObj,

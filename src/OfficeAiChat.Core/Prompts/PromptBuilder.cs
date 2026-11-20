@@ -98,6 +98,7 @@ public static partial class PromptBuilder
             sb.AppendLine("- Công cụ báo lỗi thì tài liệu đã được khôi phục: đọc thông báo, sửa code rồi gọi lại (tối đa 3 lần); vẫn lỗi thì nói rõ cho người dùng.");
             sb.AppendLine("- Câu trả lời cuối cùng chỉ báo những gì công cụ THẬT SỰ đã làm (dựa trên kết quả công cụ trả về), ngắn gọn bằng tiếng Việt. Hỏi đáp/phân tích thì trả lời trực tiếp bằng Markdown, không cần gọi công cụ sửa.");
             sb.AppendLine("- KHÔNG viết thẻ <office_edit>/<office_script>/<office_query> trong câu trả lời: chúng không được chạy ở chế độ này.");
+            sb.AppendLine("- Phạm vi làm việc: tài liệu đang mở (qua công cụ office_*) và thư mục liên kết. KHÔNG đọc mã nguồn hay file dữ liệu của add-in (thư mục phiên chat, agy-workspace), KHÔNG quét ổ đĩa hay thư mục người dùng để tìm cách làm: mọi khả năng có sẵn đã được mô tả trong quy tắc này và skill.");
             sb.AppendLine("- Mọi thao tác trên tài liệu ĐANG MỞ phải đi qua các công cụ office_* (để có tô vàng, Hoàn tác và kiểm tra an toàn). KHÔNG điều khiển Office từ bên ngoài bằng COM/win32com/PowerShell/VBA, KHÔNG ghi đè file tài liệu đang mở bằng openpyxl/python-docx.");
             sb.AppendLine();
         }
@@ -178,7 +179,13 @@ public static partial class PromptBuilder
         {
             var label = File.Exists(linkedFolderPath) ? "[FILE TÀI LIỆU LIÊN KẾT]" : "[THƯ MỤC TÀI LIỆU LIÊN KẾT]";
             sb.AppendLine($"{label}: {NeutralizeUntrusted(linkedFolderPath)}");
-            sb.AppendLine("(Áp dụng quy tắc đọc file liên kết; đọc các file @ten_file được nhắc nếu có.)");
+            var linkedFiles = ListLinkedFilesForPrompt(linkedFolderPath);
+            if (linkedFiles.Count > 0)
+            {
+                sb.AppendLine($"Các file ({linkedFiles.Count}): {NeutralizeUntrusted(string.Join(", ", linkedFiles))}");
+            }
+
+            sb.AppendLine("(Đưa dữ liệu các file này vào tài liệu bằng ReadLinkedFile(\"tên_file\") ngay trong code của office_run_script / office_query — không cần tìm hay đọc gì khác trên máy. Đọc các file @ten_file được nhắc nếu có.)");
             sb.AppendLine();
         }
 
@@ -237,6 +244,19 @@ public static partial class PromptBuilder
         return sb.ToString();
     }
 
+    private static IReadOnlyList<string> ListLinkedFilesForPrompt(string linkedPath)
+    {
+        try
+        {
+            var all = OfficeAiChat.Core.Scripting.LinkedFileAccess.List(linkedPath);
+            return all.Length <= 60 ? all : [.. all.Take(60), $"… (+{all.Length - 60} file)"];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
     /// <summary>Folder name of the app's agy workspace (holds its GEMINI.md).</summary>
     public static string RulesProfile(OfficeAppType appType) => appType switch
     {
@@ -262,6 +282,7 @@ public static partial class PromptBuilder
         sb.AppendLine("[HƯỚNG DẪN VIẾT CODE C# CHẠY TRONG OFFICE (office_query / office_run_script)]");
         sb.AppendLine("- Biến có sẵn (kiểu dynamic): app, doc, selection, targetRange (vùng đã ghim hoặc đang chọn), Print(object) để in kết quả về cho AI, và Highlight(object) để tô vàng nhẹ vùng đã sửa.");
         sb.AppendLine("- Viết lệnh C# trực tiếp (top-level), KHÔNG bọc class/Main, KHÔNG dùng System.IO/System.Net/Diagnostics/Reflection.");
+        sb.AppendLine("- Đọc file trong thư mục liên kết ngay trong code: ReadLinkedFile(\"tên_file\") trả về toàn bộ nội dung chữ, ListLinkedFiles() liệt kê các file. Chỉ đọc được file trong thư mục liên kết. Dùng cách này để NHẬP dữ liệu file (csv, txt, acf...) vào tài liệu trong MỘT lần chạy script, thay vì chép số liệu vào code.");
         sb.AppendLine("- Chỉ dùng tham số vị trí (KHÔNG dùng named argument như Direction: 0) và dùng SỐ NGUYÊN thay cho enum Wd.../Xl...:");
 
         switch (appType)

@@ -121,7 +121,7 @@ internal static class ExcelScenarios
                 sheet.Range["H1"].Select();
                 dynamic pin = Await(adapter.CaptureCurrentSelectionAsync());
                 Check(pin is not null, "nothing pinned");
-                bool replaced = Await(adapter.ReplacePinnedSelectionAsync((string)pin.PinId, "moi"));
+                bool replaced = Await(adapter.ReplacePinnedSelectionAsync((string)pin!.PinId, "moi"));
                 Check(replaced, "replace returned false");
                 Check((string)sheet.Range["H1"].Value2 == "moi", $"H1 = {sheet.Range["H1"].Value2}");
                 bool undone = Await(adapter.UndoLastActionAsync());
@@ -191,6 +191,33 @@ internal static class ExcelScenarios
                 finally
                 {
                     File.Delete(csv);
+                }
+            });
+
+            runner.Run("E18 Script nhập file từ thư mục liên kết bằng ReadLinkedFile, chặn file ngoài thư mục", () =>
+            {
+                var linked = Path.Combine(Path.GetTempPath(), "officeai_linked_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(linked);
+                File.WriteAllText(Path.Combine(linked, "inc01.acf"), "Depth,A0,B0\r\n0.5,-9.86,-9.55\r\n1.0,-10.07,-9.60\r\n");
+                try
+                {
+                    adapter.LinkedFolder = linked;
+                    Ok(Await(adapter.ExecuteOfficeScriptAsync(
+                        "dynamic ws = xl.GetOrCreateSheet(\"inc01\", true);" +
+                        "var lines = ReadLinkedFile(\"inc01.acf\").Split(new[] { \"\\r\\n\", \"\\n\" }, StringSplitOptions.RemoveEmptyEntries);" +
+                        "var data = new object[lines.Length, 3];" +
+                        "for (int r = 0; r < lines.Length; r++) { var p = lines[r].Split(','); for (int c = 0; c < 3; c++) { data[r, c] = double.TryParse(p[c], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : p[c]; } }" +
+                        "xl.WriteValues(ws.Range[\"A1\"], data); Print(lines.Length + \" dòng\");",
+                        null)), "import via ReadLinkedFile");
+                    dynamic ws = wb.Worksheets["inc01"];
+                    Check(Convert.ToDouble(ws.Range["B3"].Value2) == -10.07, $"B3 = {ws.Range["B3"].Value2}");
+                    Rejected(Await(adapter.ExecuteOfficeScriptAsync("Print(ReadLinkedFile(@\"C:\\Windows\\win.ini\"));", null)), "read outside linked folder");
+                    Await(adapter.UndoLastActionAsync());
+                }
+                finally
+                {
+                    adapter.LinkedFolder = null;
+                    Directory.Delete(linked, recursive: true);
                 }
             });
 

@@ -98,8 +98,7 @@ public sealed class TaskPaneControl : UserControl, ITaskPaneControlCom
             _toolServer = new OfficeAiChat.Core.Mcp.McpHttpServer(OfficeAiChat.Core.Mcp.OfficeMcpTools.ServerName, tools.Tools);
             _toolServer.Start();
             _agentRunner = new OfficeAiChat.Core.Acp.AgyAcpRunner(() => _settings.AgyExecutablePath);
-            var server = _toolServer;
-            _controller.UseAgent(_agentRunner, tools, () => new OfficeAiChat.Core.Acp.McpServerEndpoint(server.ServerName, server.Url, server.Token));
+            _controller.UseAgent(_agentRunner, tools, _toolServer);
         }
         catch (Exception ex)
         {

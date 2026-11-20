@@ -5,7 +5,12 @@ using OfficeAiChat.Core.Prompts;
 namespace OfficeAiChat.Core.Mcp;
 
 /// <summary>What the agent changed in the document during one turn.</summary>
-public sealed record OfficeTurnSummary(int EditCount, string? LastAction, bool PinReplaced, IReadOnlyList<string> ScriptOutputs);
+public sealed record OfficeTurnSummary(
+    int EditCount,
+    string? LastAction,
+    bool PinReplaced,
+    IReadOnlyList<string> ScriptOutputs,
+    IReadOnlyList<string> ToolCalls);
 
 /// <summary>
 /// The Office tools one chat pane offers to the agent: read the document, run read-only C# queries,
@@ -26,6 +31,7 @@ public sealed class OfficeMcpTools
     private string? _lastAction;
     private bool _pinReplaced;
     private readonly List<string> _scriptOutputs = [];
+    private readonly List<string> _toolCalls = [];
 
     public OfficeMcpTools(IOfficeAdapter adapter)
     {
@@ -45,6 +51,7 @@ public sealed class OfficeMcpTools
             _lastAction = null;
             _pinReplaced = false;
             _scriptOutputs.Clear();
+            _toolCalls.Clear();
         }
     }
 
@@ -53,7 +60,7 @@ public sealed class OfficeMcpTools
         lock (_stateLock)
         {
             _turnActive = false;
-            return new OfficeTurnSummary(_editCount, _lastAction, _pinReplaced, _scriptOutputs.ToList());
+            return new OfficeTurnSummary(_editCount, _lastAction, _pinReplaced, _scriptOutputs.ToList(), _toolCalls.ToList());
         }
     }
 
@@ -89,13 +96,14 @@ public sealed class OfficeMcpTools
                 {
                     var context = await _adapter.GetDocumentContextAsync(CurrentPinId()).ConfigureAwait(false);
                     return new McpToolResult(PromptBuilder.WrapUntrusted("ngu_canh_tai_lieu", Limit(context)));
-                })),
+                }, "office_read_document")),
 
             new McpTool(
                 "office_query",
                 "Chạy code C# CHỈ ĐỌC trên tài liệu đang mở và trả về những gì Print(...) in ra. Dùng khi cần dữ liệu " +
                 "chưa có trong office_read_document (công thức, sheet khác, chuỗi biểu đồ...). Biến có sẵn: app, doc, selection, " +
-                "targetRange, Print(object), và xl (Excel). Không được gán/sửa gì trong tài liệu.",
+                "targetRange, Print(object), xl (Excel), ReadLinkedFile(\"tên_file\") và ListLinkedFiles() để đọc file của thư mục liên kết. " +
+                "Không được gán/sửa gì trong tài liệu.",
                 Schema(("code", "string", "Code C# top-level, chỉ đọc.", null)),
                 (args, ct) => RunAsync(async () =>
                 {
@@ -104,13 +112,15 @@ public sealed class OfficeMcpTools
                     return result.Success
                         ? new McpToolResult(PromptBuilder.WrapUntrusted("ket_qua_truy_van", Limit(result.Output ?? "(không có kết quả in ra)")))
                         : new McpToolResult("Query lỗi: " + result.ErrorMessage, IsError: true);
-                })),
+                }, "office_query: " + Arg(args, "code"))),
 
             new McpTool(
                 "office_run_script",
                 "Chạy code C# để SỬA tài liệu đang mở bằng công cụ thật của Office (định dạng, công thức, bảng, biểu đồ, " +
                 "thêm sheet/slide, mục lục...). Biến có sẵn: app, doc, selection, targetRange, Print(object), Highlight(range), " +
-                "và xl (Excel). Nếu lỗi, tài liệu được khôi phục nguyên trạng và bạn nhận thông báo lỗi để sửa code rồi gọi lại. " +
+                "xl (Excel), ReadLinkedFile(\"tên_file\") trả về nội dung chữ của một file trong thư mục liên kết và ListLinkedFiles() " +
+                "liệt kê các file đó (dùng để NHẬP dữ liệu file vào tài liệu trong một lần chạy). " +
+                "Nếu lỗi, tài liệu được khôi phục nguyên trạng và bạn nhận thông báo lỗi để sửa code rồi gọi lại. " +
                 "Dùng Print(...) để báo kết quả thật (ví dụ số dòng đã ghi).",
                 Schema(("code", "string", "Code C# top-level, chỉ tham số vị trí, số nguyên thay cho enum.", null)),
                 (args, ct) => RunAsync(async () =>
@@ -125,7 +135,7 @@ public sealed class OfficeMcpTools
                     RecordEdit("script", result.Output);
                     return new McpToolResult("Đã chạy xong trên tài liệu." +
                         (string.IsNullOrWhiteSpace(result.Output) ? string.Empty : "\n" + PromptBuilder.WrapUntrusted("ket_qua_script", Limit(result.Output))));
-                })),
+                }, "office_run_script: " + Arg(args, "code"))),
 
             new McpTool(
                 "office_edit_text",
@@ -161,17 +171,22 @@ public sealed class OfficeMcpTools
 
                     RecordEdit(action, null, pinReplaced: action == "replace");
                     return new McpToolResult(action == "replace" ? "Đã thay thế vùng ghim." : "Đã chèn nội dung.");
-                }))
+                }, "office_edit_text: " + Arg(args, "action")))
         ];
     }
 
-    private async Task<McpToolResult> RunAsync(Func<Task<McpToolResult>> action)
+    private async Task<McpToolResult> RunAsync(Func<Task<McpToolResult>> action, string? callLabel = null)
     {
         lock (_stateLock)
         {
             if (!_turnActive)
             {
                 return new McpToolResult("Không có yêu cầu nào của người dùng đang chạy trong khung chat này.", IsError: true);
+            }
+
+            if (callLabel is not null)
+            {
+                _toolCalls.Add(callLabel);
             }
         }
 

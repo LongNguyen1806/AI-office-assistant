@@ -105,6 +105,8 @@ public sealed partial class WordAdapter : IOfficeAdapter
         return _wordApp.Selection;
     }
 
+    public string? LinkedFolder { get; set; }
+
     public OfficeAppType AppType => OfficeAppType.Word;
 
     public string GetActiveDocumentPath()
@@ -502,6 +504,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                 var printLog = new StringBuilder();
                 var globals = new OfficeScriptGlobals
                 {
+                    LinkedFolder = LinkedFolder,
                     app = _wordApp,
                     doc = doc,
                     selection = sel,
@@ -578,6 +581,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
                 var printLog = new StringBuilder();
                 var globals = new OfficeScriptGlobals
                 {
+                    LinkedFolder = LinkedFolder,
                     app = _wordApp,
                     doc = doc,
                     selection = sel,

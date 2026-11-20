@@ -66,6 +66,16 @@ public sealed class ChatController
         _agentUnavailable = false;
     }
 
+    /// <summary>Same as <see cref="UseAgent(IAgentRunner, OfficeMcpTools, Func{McpServerEndpoint})"/> for a running tool server.</summary>
+    public void UseAgent(IAgentRunner runner, OfficeMcpTools tools, McpHttpServer server) =>
+        UseAgent(runner, tools, () => new McpServerEndpoint(server.ServerName, server.Url, server.Token));
+
+    /// <summary>The last agent turn (answer, token usage), for diagnostics and measurements.</summary>
+    public AgentTurnResult? LastAgentTurn { get; private set; }
+
+    /// <summary>Office tool calls of the last agent turn (name + code), for diagnostics.</summary>
+    public IReadOnlyList<string> LastAgentToolCalls { get; private set; } = [];
+
     /// <summary>True when requests currently run as agent turns with Office tools.</summary>
     public bool AgentModeActive => _agent is not null && _settings.UseAgentTools && !_agentUnavailable;
 
@@ -167,6 +177,7 @@ public sealed class ChatController
             var pinSnapshot = CurrentPin;
             var prevConversationId = session.AgyConversationId;
 
+            _officeAdapter.LinkedFolder = UseLinkedFolder ? session.LinkedFolderPath : null;
             var docContext = await _officeAdapter.GetDocumentContextAsync(pinSnapshot?.PinId);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -626,10 +637,12 @@ public sealed class ChatController
         try
         {
             result = await _agent!.RunTurnAsync(request, OnEvent, cancellationToken);
+            LastAgentTurn = result;
         }
         finally
         {
             summary = _agentTools.EndTurn();
+            LastAgentToolCalls = summary.ToolCalls;
             _lastTurnUndoSteps = Math.Max(1, summary.EditCount);
             onStatus?.Invoke(string.Empty);
         }
@@ -662,7 +675,8 @@ public sealed class ChatController
         if (title.Contains("office_query", StringComparison.OrdinalIgnoreCase)) return "Đang tra cứu dữ liệu trong tài liệu…";
         if (title.Contains("office_run_script", StringComparison.OrdinalIgnoreCase)) return "Đang sửa tài liệu…";
         if (title.Contains("office_edit_text", StringComparison.OrdinalIgnoreCase)) return "Đang ghi nội dung vào tài liệu…";
-        return $"Đang dùng công cụ: {title}";
+        var shortTitle = title.Replace('\n', ' ').Trim();
+        return $"Đang dùng công cụ: {(shortTitle.Length > 70 ? shortTitle[..70] + "…" : shortTitle)}";
     }
 
     public void StartNewSession()

@@ -58,7 +58,7 @@ internal static class PowerPointScenarios
                 slide.Shapes[2].TextFrame.TextRange.Select();
                 dynamic pin = Await(adapter.CaptureCurrentSelectionAsync());
                 Check(pin is not null, "nothing pinned");
-                bool replaced = Await(adapter.ReplacePinnedSelectionAsync((string)pin.PinId, "Nội dung ĐÃ SỬA"));
+                bool replaced = Await(adapter.ReplacePinnedSelectionAsync((string)pin!.PinId, "Nội dung ĐÃ SỬA"));
                 Check(replaced, "replace returned false");
                 Check((string)slide.Shapes[2].TextFrame.TextRange.Text == "Nội dung ĐÃ SỬA", $"text = {slide.Shapes[2].TextFrame.TextRange.Text}");
                 bool undone = Await(adapter.UndoLastActionAsync());
@@ -100,7 +100,7 @@ internal static class PowerPointScenarios
         }
         finally
         {
-            try { pres.Saved = -1; pres?.Close(); } catch { }
+            try { if (pres is not null) { pres.Saved = -1; pres.Close(); } } catch { }
             try { app.Quit(); } catch { }
             Program.Release(pres);
             Program.Release(app);

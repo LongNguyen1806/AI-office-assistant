@@ -129,6 +129,9 @@ public interface IAgyClient
 public interface IOfficeAdapter
 {
     OfficeAppType AppType { get; }
+
+    /// <summary>Linked folder/file of the chat, readable by scripts through ReadLinkedFile/ListLinkedFiles.</summary>
+    string? LinkedFolder { get; set; }
     string GetActiveDocumentPath();
     Task<string> GetDocumentContextAsync(string? activePinId = null);
     Task<PinnedSelection?> CaptureCurrentSelectionAsync();

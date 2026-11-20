@@ -8,6 +8,7 @@ namespace OfficeAiChat.RealOfficeTests;
 /// Full chat turns with the real agy CLI and a real Excel workbook (uses the user's agy login and quota).
 /// Sessions are created in a temp folder and deleted afterwards, which also deletes their agy conversations.
 /// Optional: --acf-folder=PATH copies the *.acf files of that folder to a temp folder and asks for one sheet per file.
+/// By default requests run in agent mode (agy acp + Office MCP tools, one turn per request); --legacy uses the tag flow.
 /// </summary>
 internal static class EndToEndScenarios
 {
@@ -26,6 +27,11 @@ internal static class EndToEndScenarios
         dynamic? wb = null;
         dynamic? store = null;
         var sessionIds = new List<string>();
+        var agentParts = new List<dynamic>();
+        var tempDirs = new List<string>();
+        dynamic? lastRunner = null;
+        var legacy = args.Contains("--legacy");
+        Console.WriteLine($"  mode: {(legacy ? "legacy tags" : "agent (ACP + MCP)")}");
         try
         {
             app.Visible = false;
@@ -47,6 +53,20 @@ internal static class EndToEndScenarios
             {
                 dynamic c = host.CreateCore("OfficeAiChat.Core.Chat.ChatController", agy, adapter, store, settings);
                 sessionIds.Add((string)c.ActiveSession.Id);
+                lastRunner = null;
+                if (!legacy)
+                {
+                    // Exactly what a chat pane does: its own tool server and long-lived agy acp.
+                    dynamic tools = host.CreateCore("OfficeAiChat.Core.Mcp.OfficeMcpTools", (object)adapter);
+                    dynamic server = host.CreateCore("OfficeAiChat.Core.Mcp.McpHttpServer", "office", tools.Tools);
+                    server.Start();
+                    dynamic acp = host.CreateCore("OfficeAiChat.Core.Acp.AgyAcpRunner", new Func<string>(() => agyExe), null);
+                    c.UseAgent(acp, tools, server);
+                    agentParts.Add(acp);
+                    agentParts.Add(server);
+                    lastRunner = acp;
+                }
+
                 return c;
             }
 
@@ -71,7 +91,25 @@ internal static class EndToEndScenarios
                     request, null, new Action<string>(OnDelta), CancellationToken.None, null, null, new Action<string>(OnStatus));
                 dynamic result = Await(task);
                 Console.WriteLine($"        AI: {Shorten((string)result.ExplanationText)}");
-                Console.WriteLine($"        AutoApplied={result.AutoApplied} Action={result.AppliedAction} Status={string.Join(" | ", statuses)}");
+                Console.WriteLine($"        AutoApplied={result.AutoApplied} Action={result.AppliedAction} Status={string.Join(" | ", statuses.Where(x => x.Length > 0).Distinct())}");
+                var seconds = (DateTime.Now - started).TotalSeconds;
+                if (lastRunner is not null)
+                {
+                    dynamic? usage = controller.LastAgentTurn?.Usage;
+                    Console.WriteLine($"        ĐO: {seconds:0.0}s · agy khởi động {lastRunner.ProcessStarts} lần · token vào {usage?.InputTokens} (cache {usage?.CachedReadTokens}) · ra {usage?.OutputTokens} · suy nghĩ {usage?.ThoughtTokens}");
+                    foreach (string call in controller.LastAgentToolCalls)
+                    {
+                        var oneLine = call.Replace('\n', ' ').Replace('\r', ' ');
+                        Console.WriteLine($"        CÔNG CỤ: {(oneLine.Length > 220 ? oneLine[..220] + " …" : oneLine)}");
+                    }
+
+                    Check((int)lastRunner.ProcessStarts == 1, $"agy started {lastRunner.ProcessStarts} times for one request");
+                }
+                else
+                {
+                    Console.WriteLine($"        ĐO: {seconds:0.0}s (legacy)");
+                }
+
                 return result;
             }
 
@@ -94,7 +132,8 @@ internal static class EndToEndScenarios
             {
                 runner.Run("X02 Nhập các file .acf, mỗi file 1 sheet", () =>
                 {
-                    var copy = Path.Combine(sessionsDir, "acf");
+                    var copy = Path.Combine(Path.GetTempPath(), "OfficeAiAcf_" + Guid.NewGuid().ToString("N"));
+                    tempDirs.Add(copy);
                     Directory.CreateDirectory(copy);
                     var files = Directory.GetFiles(acfFolder, "*.acf");
                     foreach (var f in files)
@@ -123,6 +162,7 @@ internal static class EndToEndScenarios
 
             runner.Run("A01 ACP + MCP: Gemini tự gọi công cụ Office, sửa ô A1 trong MỘT lượt", () =>
             {
+                string? a01Session = null;
                 dynamic ws = wb.Worksheets[1];
                 ws.Range["A1"].Value2 = "AAA";
                 dynamic tools = host.CreateCore("OfficeAiChat.Core.Mcp.OfficeMcpTools", (object)adapter);
@@ -143,11 +183,11 @@ internal static class EndToEndScenarios
 
                     tools.BeginTurn(null);
                     var sw = System.Diagnostics.Stopwatch.StartNew();
-                    dynamic turn = Await(acp.RunTurnAsync((dynamic)request, null, CancellationToken.None));
+                    dynamic turn = Await(acp.RunTurnAsync((dynamic)request!, null, CancellationToken.None));
                     sw.Stop();
                     dynamic summary = tools.EndTurn();
 
-                    try { store.TryDeleteAgyConversation((string)turn.SessionId); } catch { }
+                    a01Session = (string)turn.SessionId;
                     Console.WriteLine($"        AI: {Shorten((string)turn.Text)}");
                     Console.WriteLine($"        {sw.Elapsed.TotalSeconds:0.0}s · agy khởi động {acp.ProcessStarts} lần · sửa {summary.EditCount} lần · " +
                                       $"token vào {turn.Usage?.InputTokens} (cache {turn.Usage?.CachedReadTokens}) ra {turn.Usage?.OutputTokens}");
@@ -159,11 +199,23 @@ internal static class EndToEndScenarios
                 {
                     Await(acp.DisposeAsync().AsTask());
                     Await(server.DisposeAsync().AsTask());
+                    if (a01Session is not null)
+                    {
+                        // Same path the add-in uses: agy created it for us -> ledger -> cleanup.
+                        store.RecordCreatedAgyConversation(a01Session);
+                        store.PurgeOrphanOfficeConversations(TimeSpan.Zero, a01Session);
+                    }
                 }
             });
 
             runner.Run("X03 Xóa phiên → xóa luôn hội thoại agy của phiên đó", () =>
             {
+                foreach (var part in agentParts)
+                {
+                    try { Await(part.DisposeAsync().AsTask()); } catch { }
+                }
+
+                agentParts.Clear();
                 foreach (var id in sessionIds)
                 {
                     store.DeleteSession(id);
@@ -182,6 +234,11 @@ internal static class EndToEndScenarios
         }
         finally
         {
+            foreach (var part in agentParts)
+            {
+                try { Await(part.DisposeAsync().AsTask()); } catch { }
+            }
+
             if (store is not null && !cleanedUp)
             {
                 foreach (var id in sessionIds)
@@ -195,6 +252,10 @@ internal static class EndToEndScenarios
             Program.Release(wb);
             Program.Release(app);
             try { Directory.Delete(sessionsDir, recursive: true); } catch { }
+            foreach (var dir in tempDirs)
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
         }
     }
 

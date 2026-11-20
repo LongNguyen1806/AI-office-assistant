@@ -58,7 +58,7 @@ internal static class WordScenarios
                 doc.Paragraphs[2].Range.Select();
                 dynamic pin = Await(adapter.CaptureCurrentSelectionAsync());
                 Check(pin is not null, "nothing pinned");
-                bool replaced = Await(adapter.ReplacePinnedSelectionAsync((string)pin.PinId, "Đoạn hai ĐÃ SỬA."));
+                bool replaced = Await(adapter.ReplacePinnedSelectionAsync((string)pin!.PinId, "Đoạn hai ĐÃ SỬA."));
                 Check(replaced, "replace returned false");
                 Check(Text().Contains("Đoạn hai ĐÃ SỬA.") && !Text().Contains("cần sửa"), $"text: {Text()}");
                 bool undone = Await(adapter.UndoLastActionAsync());
