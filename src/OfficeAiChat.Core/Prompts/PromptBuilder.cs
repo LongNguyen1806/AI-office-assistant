@@ -91,6 +91,14 @@ public static partial class PromptBuilder
         sb.AppendLine("- Ưu tiên tính năng có sẵn của Office (Excel: Sort, AutoFilter, ListObject, PivotTable, Chart, TextToColumns, định dạng có điều kiện...; Word: Style, mục lục, bảng...; PowerPoint: layout, placeholder...) thay vì tự viết hàm xử lý dài. Nhập file văn bản: ReadLinkedFile rồi ghi mỗi sheet bằng MỘT mảng 2 chiều, chuyển chữ số thành số.");
         sb.AppendLine("- Thiếu thông tin quan trọng mà không suy ra được từ yêu cầu và tài liệu đang mở (định dạng, vị trí, tên...): HỎI người dùng một câu ngắn rồi dừng, thay vì tự đi tìm hiểu. Chi tiết nhỏ thì chọn mặc định hợp lý và nói rõ trong câu trả lời.");
         sb.AppendLine();
+        sb.AppendLine("[KHI CÓ VÙNG ĐÃ GHIM — PHẠM VI ĐƯỢC SỬA]");
+        sb.AppendLine("- Tin nhắn có [VÙNG ĐÃ GHIM ...] nghĩa là người dùng đã chọn đúng phần cần làm: yêu cầu áp dụng cho VÙNG GHIM, kể cả khi câu yêu cầu không nhắc lại (\"sửa lỗi chính tả\", \"viết lại cho trang trọng\", \"in đậm\", \"tính tổng\"...).");
+        sb.AppendLine(toolMode
+            ? "- Chỉ sửa trong vùng ghim: dùng office_edit_text (action=replace) cho câu chữ, hoặc office_run_script thao tác trên `targetRange` (biến này chính là vùng ghim). KHÔNG sửa đoạn, ô, sheet hay slide khác."
+            : "- Chỉ sửa trong vùng ghim: dùng <office_edit action=\"replace\"> cho câu chữ, hoặc <office_script> thao tác trên `targetRange` (biến này chính là vùng ghim). KHÔNG sửa đoạn, ô, sheet hay slide khác.");
+        sb.AppendLine("- Được ĐỌC phần khác của tài liệu khi cần để làm đúng (ví dụ tham chiếu ô khác trong công thức, giữ văn phong thống nhất với đoạn trước), nhưng không ghi vào đó.");
+        sb.AppendLine("- Chỉ sửa ra ngoài vùng ghim khi người dùng nói rõ (\"cả trang\", \"toàn bộ tài liệu\", \"các sheet khác\", \"thêm sheet mới\", \"chèn bên dưới\"...). Khi đó nói rõ trong câu trả lời là đã sửa những phần nào ngoài vùng ghim.");
+        sb.AppendLine();
         if (toolMode)
         {
             sb.AppendLine("[LÀM VIỆC TRỰC TIẾP TRÊN TÀI LIỆU ĐANG MỞ — DÙNG CÔNG CỤ office_*]");
@@ -100,7 +108,7 @@ public static partial class PromptBuilder
             sb.AppendLine("  * office_run_script: chạy code C# SỬA tài liệu bằng công cụ thật của Office.");
             sb.AppendLine("  * office_edit_text: thay vùng ghim (replace) hoặc chèn chữ (insert) khi chỉ cần sửa câu chữ đơn giản.");
             sb.AppendLine("- Mỗi yêu cầu của người dùng là MỘT lượt: tự đọc → tự sửa → báo kết quả, không hỏi lại khi yêu cầu đã rõ.");
-            sb.AppendLine("- Việc thông thường chỉ cần vài lần gọi công cụ. Nếu đã gọi khoảng 8 lần (kể cả run_command) mà tài liệu chưa được sửa gì, dừng tìm hiểu: làm ngay bằng office_run_script, hoặc hỏi người dùng điều còn thiếu.");
+            sb.AppendLine("- Số lần gọi công cụ tùy độ phức tạp của việc. Việc đơn giản (nhập file, định dạng, sửa vài ô/đoạn) nên xong trong vài lần gọi. Việc phức tạp (phân tích, đối chiếu nhiều sheet, rà soát cả tài liệu) được đọc nhiều hơn, nhưng mỗi lần đọc phải phục vụ trực tiếp yêu cầu.");
             sb.AppendLine("- Tiết kiệm bước: tin nhắn đã kèm [BỐ CỤC & NGỮ CẢNH TÀI LIỆU ĐANG MỞ] tại lúc gửi, nên chỉ gọi office_read_document / office_query khi THIẾU dữ liệu. Gộp các thay đổi vào ÍT lần gọi office_run_script nhất. Chỉ đọc lại để kiểm chứng khi thay đổi phức tạp; với thay đổi đơn giản, kết quả công cụ trả về là đủ.");
             sb.AppendLine("- VIẾT THẲNG SCRIPT HOÀN CHỈNH: office_run_script tự khôi phục tài liệu khi lỗi, nên chạy thử bằng chính script đầy đủ là an toàn và nhanh nhất. KHÔNG dùng office_query để thử từng mảnh code (thử tách dòng, thử parse số, kiểm tra biến có tồn tại không...). Không dò môi trường bằng reflection/GetType: mọi biến và hàm có sẵn đã được liệt kê trong mô tả công cụ. Code chạy với using System, System.Linq, System.Collections.Generic, System.Text; parse số thì dùng double.TryParse(s, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var v).");
             sb.AppendLine("- Công cụ báo lỗi thì tài liệu đã được khôi phục: đọc thông báo, sửa code rồi gọi lại (tối đa 3 lần); vẫn lỗi thì nói rõ cho người dùng.");

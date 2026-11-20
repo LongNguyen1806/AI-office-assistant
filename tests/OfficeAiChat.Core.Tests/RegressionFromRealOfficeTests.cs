@@ -245,6 +245,25 @@ public sealed class RegressionFromRealOfficeTests : IDisposable
         Assert.Contains("CultureInfo.InvariantCulture", rules);
     }
 
+    [Theory]
+    [InlineData(OfficeAppType.Word, true, "office_edit_text")]
+    [InlineData(OfficeAppType.Excel, true, "office_edit_text")]
+    [InlineData(OfficeAppType.PowerPoint, true, "office_edit_text")]
+    [InlineData(OfficeAppType.Word, false, "<office_edit action=\"replace\">")]
+    public void Rules_LimitEditsToThePinnedRegion_UnlessTheUserSaysOtherwise(OfficeAppType app, bool toolMode, string replaceTool)
+    {
+        var rules = PromptBuilder.BuildRules(app, toolMode);
+
+        var start = rules.IndexOf("[KHI CÓ VÙNG ĐÃ GHIM — PHẠM VI ĐƯỢC SỬA]", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        var block = rules[start..rules.IndexOf(Environment.NewLine + Environment.NewLine, start, StringComparison.Ordinal)];
+        Assert.Contains("yêu cầu áp dụng cho VÙNG GHIM", block);
+        Assert.Contains("`targetRange`", block);
+        Assert.Contains(replaceTool, block);
+        Assert.Contains("KHÔNG sửa đoạn, ô, sheet hay slide khác", block);
+        Assert.Contains("Chỉ sửa ra ngoài vùng ghim khi người dùng nói rõ", block);
+    }
+
     [Fact]
     public void ExcelSkill_NamesTheDefaultQuerySqlTable()
     {
