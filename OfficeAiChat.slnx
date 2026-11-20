@@ -7,5 +7,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/OfficeAiChat.Core.Tests/OfficeAiChat.Core.Tests.csproj" />
+    <Project Path="tests/OfficeAiChat.RealOfficeTests/OfficeAiChat.RealOfficeTests.csproj" />
   </Folder>
 </Solution>

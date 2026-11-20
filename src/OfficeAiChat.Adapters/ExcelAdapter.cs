@@ -773,6 +773,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
             var existingSheetIds = CaptureWorksheetIdentities(wb);
             var existingChartIds = CaptureChartIdentities(wb);
             List<FormatSnapshot>? formatSnapshots = null;
+            IReadOnlyList<UsedRect>? preUsed = null;
 
             bool origScreenUpdating = true;
             bool origEnableEvents = true;
@@ -789,7 +790,7 @@ public sealed class ExcelAdapter : IOfficeAdapter
 
                 // Full pre-script snapshot of used cells (within budget) so Undo also restores cells the script
                 // wrote directly through COM, not only the target range and xl.* writes.
-                var preUsed = CaptureFullWorkbookSnapshot(wb, sheetName, scriptUndoAreas, snapshottedKeys);
+                preUsed = CaptureFullWorkbookSnapshot(wb, sheetName, scriptUndoAreas, snapshottedKeys);
 
                 // Excel clears its own Ctrl+Z stack after any add-in edit, so also keep a full copy (incl. formats).
                 formatSnapshots = CaptureFormatSnapshots(wb, preUsed);
@@ -862,6 +863,17 @@ public sealed class ExcelAdapter : IOfficeAdapter
             }
             catch (Exception ex)
             {
+                // Roll back exactly like Undo: first clear cells the script wrote outside the old used ranges.
+                if (preUsed is not null)
+                {
+                    try
+                    {
+                        var postUsedOnFailure = CaptureUsedRects(wb, preUsed.Select(p => p.SheetName));
+                        ClearGrownAreas(wb, preUsed, postUsedOnFailure);
+                    }
+                    catch { }
+                }
+
                 if (formatSnapshots is not null)
                 {
                     RestoreFormatSnapshots(wb, formatSnapshots);

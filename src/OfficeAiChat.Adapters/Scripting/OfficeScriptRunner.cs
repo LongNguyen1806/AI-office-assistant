@@ -143,9 +143,14 @@ internal static class OfficeScriptRunner
             typeof(object).Assembly,
             typeof(Enumerable).Assembly,
             typeof(Microsoft.CSharp.RuntimeBinder.Binder).Assembly,
-            typeof(ExpandoObject).Assembly,
-            typeof(OfficeScriptGlobals).Assembly
+            typeof(ExpandoObject).Assembly
         };
+
+        // The globals type and every add-in assembly its public surface uses (e.g. OfficeAiChat.Core for
+        // ScriptExecutionGuard) must be registered with the script loader. Inside Office the add-in lives in an
+        // isolated AssemblyLoadContext; an unregistered dependency would be resolved to a second copy and the
+        // compiled script then fails with MissingMethodException on members typed with it.
+        refs.AddRange(AddInAssembliesUsedByScripts());
 
         foreach (var asmName in new[] { "System.Runtime", "System.Collections", "System.Dynamic.Runtime", "netstandard" })
         {
@@ -160,6 +165,27 @@ internal static class OfficeScriptRunner
         }
 
         return refs.Distinct().ToArray();
+    }
+
+    /// <summary>
+    /// The assembly of the script globals plus all OfficeAiChat assemblies it references, taken from the
+    /// globals' own load context so the script binds to exactly the instances the add-in is running.
+    /// </summary>
+    internal static IReadOnlyList<Assembly> AddInAssembliesUsedByScripts()
+    {
+        var globalsAssembly = typeof(OfficeScriptGlobals).Assembly;
+        var context = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(globalsAssembly)
+                      ?? System.Runtime.Loader.AssemblyLoadContext.Default;
+        var result = new List<Assembly> { globalsAssembly, typeof(ScriptExecutionGuard).Assembly };
+        foreach (var name in globalsAssembly.GetReferencedAssemblies())
+        {
+            if (name.Name?.StartsWith("OfficeAiChat.", StringComparison.Ordinal) == true)
+            {
+                result.Add(context.LoadFromAssemblyName(name));
+            }
+        }
+
+        return result.Distinct().ToArray();
     }
 
     private static ScriptOptions BuildRestrictedOptions(IReadOnlyList<Assembly> references)

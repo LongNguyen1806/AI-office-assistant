@@ -301,7 +301,7 @@ public sealed class SessionManagerTests : IDisposable
     }
 
     [Fact]
-    public void DeleteSession_AlsoPurgesOldOrphanOfficeConversations_ButNeverUserOrRecentOnes()
+    public void DeleteSession_PurgesOnlyOrphansThisStoreCreated_NeverOtherStoresUserOrRecentOnes()
     {
         var sessionsDir = Path.Combine(_tempDir, "sessions_orphans");
         var agyRoot = Path.Combine(_tempDir, "mock_agy_orphans");
@@ -312,6 +312,7 @@ public sealed class SessionManagerTests : IDisposable
         var referenced = Guid.NewGuid().ToString("D");    // still used by a remaining session -> keep
         var orphanRecent = Guid.NewGuid().ToString("D");  // touched 1 min ago (turn may be running) -> keep
         var userOwn = Guid.NewGuid().ToString("D");       // user's own CLI chat -> never touched
+        var otherStore = Guid.NewGuid().ToString("D");    // Office AI conversation of ANOTHER session store -> never touched
         var deletedSessionConv = Guid.NewGuid().ToString("D");
 
         const string officePrompt = "Bạn là trợ lý soạn thảo và tự động hóa Microsoft Office chuyên nghiệp (tiếng Việt).";
@@ -328,7 +329,8 @@ public sealed class SessionManagerTests : IDisposable
             foreach (var (id, preview, time) in new[]
                      {
                          (orphanOld, officePrompt, old), (orphanNewMarker, markerPrompt, old), (referenced, officePrompt, old), (orphanRecent, officePrompt, recent),
-                         (userOwn, "Code review for my project", old), (deletedSessionConv, officePrompt, old)
+                         (userOwn, "Code review for my project", old), (deletedSessionConv, officePrompt, old),
+                         (otherStore, markerPrompt, old)
                      })
             {
                 TestSqlite.ExecSimple(db, $"INSERT INTO conversation_summaries VALUES ('{id}', '', '{preview}', '{time}');");
@@ -338,6 +340,10 @@ public sealed class SessionManagerTests : IDisposable
         {
             _ = TestSqlite.Close(db);
         }
+
+        // Conversations this store created earlier but no session references any more (e.g. a stopped first turn).
+        Directory.CreateDirectory(sessionsDir);
+        File.WriteAllLines(Path.Combine(sessionsDir, SessionManager.LedgerFileName), [orphanOld, orphanNewMarker, orphanRecent]);
 
         var manager = new SessionManager(sessionsDir, maxMessagesPerSession: 10, agyRootDirectories: [agyRoot]);
         var keep = manager.CreateNewSession(@"D:\Keep.docx", OfficeAppType.Word);
@@ -355,6 +361,13 @@ public sealed class SessionManagerTests : IDisposable
         Assert.True(SummaryRowExists(dbPath, referenced));
         Assert.True(SummaryRowExists(dbPath, orphanRecent));
         Assert.True(SummaryRowExists(dbPath, userOwn));
+        Assert.True(SummaryRowExists(dbPath, otherStore));
+
+        var ledger = File.ReadAllLines(Path.Combine(sessionsDir, SessionManager.LedgerFileName));
+        Assert.DoesNotContain(deletedSessionConv, ledger);
+        Assert.DoesNotContain(orphanOld, ledger);
+        Assert.Contains(orphanRecent, ledger); // retried by a later cleanup
+        Assert.Contains(referenced, ledger);
     }
 
     private static string CreateMockSummariesDb(

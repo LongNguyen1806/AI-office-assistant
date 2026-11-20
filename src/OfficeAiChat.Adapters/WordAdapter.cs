@@ -295,7 +295,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
 
     public Task<bool> ReplacePinnedSelectionAsync(string pinId, string newText)
     {
-        return Task.FromResult(InvokeOnUi(() =>
+        return Task.FromResult(InvokeOnBoundDocument(() =>
         {
             try
             {
@@ -342,7 +342,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
 
     public Task<bool> InsertAfterPinnedOrCursorAsync(string? pinId, string newText)
     {
-        return Task.FromResult(InvokeOnUi(() =>
+        return Task.FromResult(InvokeOnBoundDocument(() =>
         {
             try
             {
@@ -435,7 +435,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
 
     public Task<bool> UndoLastActionAsync()
     {
-        return Task.FromResult(InvokeOnUi(() =>
+        return Task.FromResult(InvokeOnBoundDocument(() =>
         {
             try
             {
@@ -463,7 +463,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
             return Task.FromResult(new ScriptExecutionResult(false, compileError));
         }
 
-        return Task.FromResult(InvokeOnUi(() =>
+        return Task.FromResult(InvokeOnBoundDocument(() =>
         {
             if (TryGetDocument() is null)
             {
@@ -550,7 +550,7 @@ public sealed partial class WordAdapter : IOfficeAdapter
             return Task.FromResult(new ScriptExecutionResult(false, compileError));
         }
 
-        return Task.FromResult(InvokeOnUi(() =>
+        return Task.FromResult(InvokeOnBoundDocument(() =>
         {
             if (TryGetDocument() is null)
             {
@@ -1280,6 +1280,68 @@ public sealed partial class WordAdapter : IOfficeAdapter
         catch
         {
             return -1;
+        }
+    }
+
+    /// <summary>
+    /// Runs an operation that changes the document with the pane's own window active, because Word groups an edit into one undo step (Application.UndoRecord) and undoes it only for the active document.
+    /// The window the user was looking at is re-activated afterwards (e.g. they switched documents while waiting).
+    /// </summary>
+    private T InvokeOnBoundDocument<T>(Func<T> action) => InvokeOnUi(() =>
+    {
+        dynamic? previous = null;
+        if (_boundWindow is not null)
+        {
+            try
+            {
+                dynamic active = _wordApp.ActiveWindow;
+                if (!IsSameComObject(active, _boundWindow))
+                {
+                    previous = active;
+                    ((dynamic)_boundWindow).Activate();
+                }
+            }
+            catch
+            {
+                previous = null;
+            }
+        }
+
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            if (previous is not null)
+            {
+                try { previous.Activate(); } catch { }
+            }
+        }
+    });
+
+    private static bool IsSameComObject(object a, object b)
+    {
+        if (ReferenceEquals(a, b))
+        {
+            return true;
+        }
+
+        IntPtr pa = IntPtr.Zero, pb = IntPtr.Zero;
+        try
+        {
+            pa = System.Runtime.InteropServices.Marshal.GetIUnknownForObject(a);
+            pb = System.Runtime.InteropServices.Marshal.GetIUnknownForObject(b);
+            return pa == pb;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (pa != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(pa);
+            if (pb != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(pb);
         }
     }
 

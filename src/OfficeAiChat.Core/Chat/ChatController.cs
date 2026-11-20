@@ -13,6 +13,7 @@ public sealed class ChatController
 {
     private const int MaxScriptSelfHealRetries = 2;
     private const int MaxQueryRounds = 6;
+    private const int MaxShownScriptOutput = 1500;
 
     private readonly IAgyClient _agyClient;
     private readonly IOfficeAdapter _officeAdapter;
@@ -399,7 +400,20 @@ public sealed class ChatController
 
         if (scriptResult.Success)
         {
-            return (true, currentResponse, currentParsed.ExplanationText);
+            // Show what the script really reported, not what the model guessed it would do.
+            var explanation = currentParsed.ExplanationText;
+            if (!string.IsNullOrWhiteSpace(scriptResult.Output))
+            {
+                var output = scriptResult.Output.Trim();
+                if (output.Length > MaxShownScriptOutput)
+                {
+                    output = output[..MaxShownScriptOutput] + " …";
+                }
+
+                explanation = $"{explanation}\n\n**Kết quả thực tế:**\n```\n{output}\n```".Trim();
+            }
+
+            return (true, currentResponse, explanation);
         }
 
         var errorNotice = $"{currentParsed.ExplanationText}\n\n*(Lỗi thực thi công cụ Office: {scriptResult.ErrorMessage})*".Trim();

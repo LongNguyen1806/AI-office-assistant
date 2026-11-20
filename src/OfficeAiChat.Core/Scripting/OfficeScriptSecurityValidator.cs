@@ -171,6 +171,12 @@ public static partial class OfficeScriptSecurityValidator
     [GeneratedRegex(@"^\s*[=+@]\s*'?[A-Za-z0-9_.]+'?\s*\|", RegexOptions.Multiline)]
     private static partial Regex DdeLinkRegex();
 
+    // External-data connections stored in the document (QueryTables/ListObjects/Connections/Power Query): like
+    // WEBSERVICE they fetch data from outside and refresh when the file is opened. A local "TEXT;C:\..." import
+    // (e.g. loading a CSV/.acf file the user linked) stays allowed; remote or UNC text sources do not.
+    [GeneratedRegex(@"^\s*(URL|OLEDB|ODBC|FINDER)\s*;|^\s*TEXT\s*;\s*(\\\\|[a-z][a-z0-9+.\-]*://)|\bWeb\.(Contents|Page|BrowserContents)\s*\(", RegexOptions.IgnoreCase | RegexOptions.Multiline)]
+    private static partial Regex ExternalConnectionRegex();
+
     public static ScriptValidationResult Validate(string? scriptCode)
     {
         if (string.IsNullOrWhiteSpace(scriptCode))
@@ -241,7 +247,8 @@ public static partial class OfficeScriptSecurityValidator
         return !string.IsNullOrEmpty(text) &&
                (DangerousFunctionRegex().IsMatch(text) ||
                 DangerousFormulaOnlyRegex().IsMatch(text) ||
-                DdeLinkRegex().IsMatch(text));
+                DdeLinkRegex().IsMatch(text) ||
+                ExternalConnectionRegex().IsMatch(text));
     }
 
     /// <summary>

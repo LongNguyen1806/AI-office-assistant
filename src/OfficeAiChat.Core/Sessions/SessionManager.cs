@@ -34,6 +34,14 @@ public sealed class SessionManager : ISessionStore
 
     private readonly string _sessionsDirectory;
     private readonly string _indexFilePath;
+    private readonly string _ledgerFilePath;
+
+    /// <summary>
+    /// agy conversations created through THIS session store (one id per line). Cleanup only ever deletes
+    /// conversations listed here, never any other agy conversation on the machine, even one that looks like an
+    /// Office AI conversation but belongs to another store (e.g. a test run with its own sessions folder).
+    /// </summary>
+    public const string LedgerFileName = "agy-conversations.txt";
     private readonly int _maxMessagesPerSession;
     private readonly IReadOnlyList<string> _agyRootDirectories;
     private readonly object _indexGate = new();
@@ -54,6 +62,7 @@ public sealed class SessionManager : ISessionStore
             "OfficeAiChat",
             "sessions");
         _indexFilePath = Path.Combine(_sessionsDirectory, "index.json");
+        _ledgerFilePath = Path.Combine(_sessionsDirectory, LedgerFileName);
         _maxMessagesPerSession = Math.Max(10, maxMessagesPerSession);
 
         if (agyRootDirectories is not null)
@@ -228,6 +237,7 @@ public sealed class SessionManager : ISessionStore
             var filePath = GetSessionFilePath(session.Id);
             var json = JsonSerializer.Serialize(session, JsonOptions);
             WriteAllTextAtomic(filePath, json);
+            AddToLedgerLocked(session.AgyConversationId);
             var fileSize = new FileInfo(filePath).Length;
 
             var index = LoadOrRebuildIndexLocked();
@@ -273,9 +283,15 @@ public sealed class SessionManager : ISessionStore
 
         if (!string.IsNullOrWhiteSpace(agyConversationId))
         {
-            TryDeleteAgyConversation(agyConversationId);
+            using (EnterIndexLock())
+            {
+                AddToLedgerLocked(agyConversationId);
+            }
         }
 
+        // The deleted session's conversation is now unreferenced, so the ledger cleanup removes it (and retries
+        // later if agy still holds it).
+        PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero, onlyId: agyConversationId);
         PurgeOrphanOfficeConversations();
         return existed || removed > 0;
     }
@@ -284,13 +300,16 @@ public sealed class SessionManager : ISessionStore
     private static readonly TimeSpan OrphanMinAge = TimeSpan.FromMinutes(10);
 
     /// <summary>
-    /// Deletes agy conversations that this add-in created (first prompt starts with the add-in's system prompt)
-    /// but that no saved session references any more — e.g. left behind by an older version or a stopped first turn.
-    /// User-started agy conversations never match the add-in prompt signature and are never touched.
+    /// Deletes agy conversations that this session store created (listed in its ledger) but that no saved session
+    /// references any more — e.g. the conversation of a deleted session, or one left by a stopped first turn.
+    /// Conversations not in the ledger are never touched. Each deletion still verifies the Office AI signature.
     /// </summary>
-    public int PurgeOrphanOfficeConversations()
+    /// <param name="minAge">Skip conversations agy touched more recently than this (a turn may still be running).</param>
+    /// <param name="onlyId">Limit the cleanup to this conversation.</param>
+    public int PurgeOrphanOfficeConversations(TimeSpan? minAge = null, string? onlyId = null)
     {
         HashSet<string> referenced;
+        List<string> candidates;
         using (EnterIndexLock())
         {
             referenced = new HashSet<string>(
@@ -299,33 +318,121 @@ public sealed class SessionManager : ISessionStore
                     .Where(id => !string.IsNullOrWhiteSpace(id))
                     .Select(id => id!.Trim()),
                 StringComparer.OrdinalIgnoreCase);
+            candidates = ReadLedgerLocked()
+                .Where(id => !referenced.Contains(id))
+                .Where(id => onlyId is null || string.Equals(id, onlyId.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        if (candidates.Count == 0)
+        {
+            return 0;
         }
 
         var purged = 0;
-        var cutoff = DateTimeOffset.UtcNow - OrphanMinAge;
-        foreach (var rootDir in _agyRootDirectories)
+        var cutoff = DateTimeOffset.UtcNow - (minAge ?? OrphanMinAge);
+        var gone = new List<string>();
+        foreach (var id in candidates)
         {
-            var dbPath = Path.Combine(rootDir, "conversation_summaries.db");
-            if (!File.Exists(dbPath))
+            var known = false;
+            var tooRecent = false;
+            foreach (var rootDir in _agyRootDirectories)
             {
-                continue;
-            }
-
-            foreach (var (id, lastModified) in ListOfficeConversations(dbPath))
-            {
-                if (referenced.Contains(id) || lastModified > cutoff)
+                var dbPath = Path.Combine(rootDir, "conversation_summaries.db");
+                if (!File.Exists(dbPath))
                 {
                     continue;
                 }
 
-                if (TryDeleteAgyConversation(id))
+                var match = ListOfficeConversations(dbPath)
+                    .FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+                if (match.Id is not null)
                 {
-                    purged++;
+                    known = true;
+                    tooRecent |= match.LastModified > cutoff;
                 }
+            }
+
+            if (tooRecent)
+            {
+                continue;
+            }
+
+            // TryDeleteAgyConversation itself re-checks the Office AI signature in agy's database.
+            if (TryDeleteAgyConversation(id))
+            {
+                purged++;
+                gone.Add(id);
+            }
+            else if (!known && !AgyConversationFilesExist(id))
+            {
+                gone.Add(id); // already removed from agy: nothing left to clean
+            }
+        }
+
+        if (gone.Count > 0)
+        {
+            using (EnterIndexLock())
+            {
+                RemoveFromLedgerLocked(gone);
             }
         }
 
         return purged;
+    }
+
+    private bool AgyConversationFilesExist(string id)
+    {
+        return _agyRootDirectories.Any(root =>
+            File.Exists(Path.Combine(root, "conversations", $"{id}.db")) ||
+            Directory.Exists(Path.Combine(root, "brain", id)));
+    }
+
+    private List<string> ReadLedgerLocked()
+    {
+        try
+        {
+            return File.Exists(_ledgerFilePath)
+                ? File.ReadAllLines(_ledgerFilePath)
+                    .Select(l => l.Trim())
+                    .Where(l => Guid.TryParseExact(l, "D", out _))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList()
+                : [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private void AddToLedgerLocked(string? agyConversationId)
+    {
+        if (string.IsNullOrWhiteSpace(agyConversationId) || !Guid.TryParseExact(agyConversationId.Trim(), "D", out var guid))
+        {
+            return;
+        }
+
+        var id = guid.ToString("D");
+        var ledger = ReadLedgerLocked();
+        if (ledger.Contains(id, StringComparer.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        ledger.Add(id);
+        Directory.CreateDirectory(_sessionsDirectory);
+        WriteAllTextAtomic(_ledgerFilePath, string.Join("\n", ledger) + "\n");
+    }
+
+    private void RemoveFromLedgerLocked(IEnumerable<string> ids)
+    {
+        var drop = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+        var ledger = ReadLedgerLocked();
+        if (ledger.RemoveAll(drop.Contains) > 0)
+        {
+            WriteAllTextAtomic(_ledgerFilePath, ledger.Count == 0 ? string.Empty : string.Join("\n", ledger) + "\n");
+        }
     }
 
     private static List<(string Id, DateTimeOffset LastModified)> ListOfficeConversations(string dbPath)
@@ -423,12 +530,15 @@ public sealed class SessionManager : ISessionStore
             SaveIndexLocked(remaining);
         }
 
-        foreach (var agyId in agyIdsToDelete)
+        using (EnterIndexLock())
         {
-            TryDeleteAgyConversation(agyId);
+            foreach (var agyId in agyIdsToDelete)
+            {
+                AddToLedgerLocked(agyId);
+            }
         }
 
-        PurgeOrphanOfficeConversations();
+        PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero);
         return count;
     }
 
@@ -507,9 +617,17 @@ public sealed class SessionManager : ISessionStore
             }
         }
 
-        foreach (var agyId in agyIdsToDelete)
+        using (EnterIndexLock())
         {
-            TryDeleteAgyConversation(agyId);
+            foreach (var agyId in agyIdsToDelete)
+            {
+                AddToLedgerLocked(agyId);
+            }
+        }
+
+        if (agyIdsToDelete.Count > 0)
+        {
+            PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero);
         }
 
         return deleted;

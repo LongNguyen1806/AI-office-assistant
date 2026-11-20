@@ -134,13 +134,13 @@ public sealed class AdapterSecurityTests
     }
 
     [Fact]
-    public void WordAdapter_WindowClosed_ReportsNoDocumentInsteadOfUsingAnotherFile()
+    public async Task WordAdapter_WindowClosed_ReportsNoDocumentInsteadOfUsingAnotherFile()
     {
-        var result = RunSta(async () =>
+        var result = await RunSta(async () =>
         {
             var adapter = new WordAdapter(new ExpandoObject(), new Control(), new ClosedComObject());
             return await adapter.ReplacePinnedSelectionAsync("_OfficeAiPin_x", "text");
-        }).GetAwaiter().GetResult();
+        });
 
         Assert.False(result);
     }

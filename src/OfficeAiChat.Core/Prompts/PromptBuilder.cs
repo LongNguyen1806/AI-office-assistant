@@ -87,6 +87,12 @@ public static partial class PromptBuilder
         sb.AppendLine("3. ĐỌC / KIỂM TRA DỮ LIỆU CHUYÊN SÂU TRONG TÀI LIỆU ĐANG MỞ (<office_query>): Nếu cần kiểm tra dữ liệu, công thức ô, cấu hình chuỗi biểu đồ (=SERIES), các Sheet/bảng/mục lục khác trong chính file đang mở chưa hiện đủ ở [NGỮ CẢNH] -> chỉ xuất khối <office_query>...</office_query> chứa code C# chỉ đọc (KHÔNG sửa file, KHÔNG dùng AddOLEObject hay nhúng file ngoài) dùng Print(...) hoặc return ... để lấy thông tin thực tế. Hệ thống sẽ chạy ngay và gửi kết quả lại cho bạn phân tích.");
         sb.AppendLine("4. DÙNG CÔNG CỤ & ĐỊNH DẠNG NÂNG CAO (<office_script>): Khi cần dùng công cụ trực tiếp của Office (đổi font/cỡ/màu chữ, công thức, tạo/cập nhật biểu đồ, tạo/sửa bảng, lọc/sắp xếp, định dạng có điều kiện, Comment, Heading, Header/Footer...) -> viết 1-2 câu giải thích ngắn ở ngoài và xuất mã C# top-level bên trong thẻ <office_script>...</office_script>.");
         sb.AppendLine();
+        sb.AppendLine("[CÁCH THẺ ĐƯỢC THỰC THI — BẮT BUỘC]");
+        sb.AppendLine("- Mỗi câu trả lời chỉ chứa MỘT thẻ <office_query> HOẶC <office_script> (không gộp cả hai). Viết câu giải thích TRƯỚC thẻ, rồi KẾT THÚC câu trả lời ngay sau thẻ đóng.");
+        sb.AppendLine("- Add-in mới là bên chạy thẻ và sẽ gửi KẾT QUẢ THẬT (hoặc lỗi) cho bạn ở tin nhắn tiếp theo. TUYỆT ĐỐI KHÔNG tự viết kết quả (kiểu \"[KẾT QUẢ ...]\"), không đoán số dòng/số sheet, không khẳng định \"đã xong\" trước khi nhận kết quả thật.");
+        sb.AppendLine("- Muốn kiểm tra sau khi sửa: dùng Print(...) ngay trong <office_script> (add-in hiển thị kết quả thật cho người dùng), hoặc đợi kết quả rồi mới gửi <office_query> ở câu trả lời sau.");
+        sb.AppendLine("- Mọi thao tác trên tài liệu ĐANG MỞ phải đi qua <office_edit>/<office_script>/<office_query> (để có tô vàng, Hoàn tác và kiểm tra an toàn). KHÔNG điều khiển Office từ bên ngoài bằng COM/win32com/PowerShell/VBA, KHÔNG ghi đè file tài liệu đang mở bằng openpyxl/python-docx.");
+        sb.AppendLine();
         AppendComScriptReference(sb, appType);
         sb.AppendLine();
         sb.AppendLine("[THƯ MỤC / FILE TÀI LIỆU LIÊN KẾT]");
@@ -193,6 +199,7 @@ public static partial class PromptBuilder
         sb.AppendLine("# Bộ công cụ Excel `xl` của add-in Office AI");
         sb.AppendLine();
         sb.AppendLine("Dùng bên trong <office_query> (chỉ đọc) hoặc <office_script>. Biến `xl`, `doc`, `targetRange` có sẵn; lấy sheet bằng `dynamic sheet = doc.ActiveSheet;` hoặc `targetRange.Worksheet`.");
+        sb.AppendLine("Tên bảng trong SQL: `xl.QuerySql(sql, range)` với MỘT vùng thì bảng tên là `data` (ví dụ `SELECT COUNT(*) FROM data`); với nhiều vùng thì dùng đúng tên bạn đặt trong các cặp (\"t1\", sheet1, \"t2\", sheet2...).");
         sb.AppendLine();
         sb.AppendLine("- CHỐNG ẢO GIÁC (Database Mode): KHÔNG tự tính nhẩm hoặc đoán số liệu chưa đọc. Trong <office_query>, ưu tiên gọi `Print(xl.InspectSchema(targetRange));` để xem cấu trúc cột chuẩn hóa + `_excel_row`, sau đó dùng `Print(xl.QuerySql(\"SELECT ...\", targetRange));` hoặc `Print(xl.QuerySql(\"SELECT ...\", \"t1\", sheet1, \"t2\", sheet2));` (chỉ đọc SQLite `:memory:`, luôn chọn `_excel_row` để trích dẫn đúng hàng/ô gốc).");
         sb.AppendLine("- Kiểm toán & đối chiếu nhanh qua `xl`: `xl.FindFormulaErrors(sheet)`, `xl.FindHardcodedInFormulaColumns(sheet)`, `xl.ReconcileTables(sheet1, sheet2, \"ma_cot_khoa\")`.");
@@ -286,19 +293,27 @@ public static partial class PromptBuilder
             return new ParsedOfficeEdit(aiResponse.Trim(), null, null);
         }
 
+        // A script is the action the user asked for: when a reply has both a script and a query (e.g. the model
+        // "verifies" its own script in the same reply), run the script; the query must never silently replace it.
+        // The last script block is the model's final version. Text after the first tag is the model guessing at
+        // results it has not seen yet, so only the text before it is shown as the explanation.
+        if (scriptMatch.Success)
+        {
+            var lastScript = OfficeScriptRegex().Matches(aiResponse)[^1];
+            return new ParsedOfficeEdit(
+                ExplanationBeforeFirstTag(aiResponse, candidates[0].Index),
+                "script",
+                null,
+                lastScript.Groups[1].Value.Trim());
+        }
+
         switch (candidates[0].Kind)
         {
             case "query":
             {
                 var queryCode = queryMatch.Groups[1].Value.Trim();
-                var explanation = OfficeQueryRegex().Replace(aiResponse, string.Empty).Trim();
-                return new ParsedOfficeEdit(explanation, "query", null, null, queryCode);
-            }
-            case "script":
-            {
-                var scriptCode = scriptMatch.Groups[1].Value.Trim();
-                var explanation = OfficeScriptRegex().Replace(aiResponse, string.Empty).Trim();
-                return new ParsedOfficeEdit(explanation, "script", null, scriptCode);
+                return new ParsedOfficeEdit(
+                    ExplanationBeforeFirstTag(aiResponse, candidates[0].Index), "query", null, null, queryCode);
             }
             default:
             {
@@ -308,6 +323,19 @@ public static partial class PromptBuilder
                 return new ParsedOfficeEdit(explanationText, action, editContent);
             }
         }
+    }
+
+    [GeneratedRegex(@"\[\s*KẾT QUẢ[^\]]*\][\s\S]*?(\[\s*HẾT KẾT QUẢ\s*\]|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex FabricatedResultRegex();
+
+    /// <summary>
+    /// Explanation shown for a script/query reply: the text before the first tag, without any result block the
+    /// model wrote itself (real results only come back from the add-in in a later message).
+    /// </summary>
+    private static string ExplanationBeforeFirstTag(string aiResponse, int firstTagIndex)
+    {
+        var before = firstTagIndex is > 0 and < int.MaxValue ? aiResponse[..firstTagIndex] : string.Empty;
+        return FabricatedResultRegex().Replace(before, string.Empty).Trim();
     }
 
     /// <summary>

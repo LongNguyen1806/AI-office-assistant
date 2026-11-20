@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Real-Office test runner. It does NOT reference the add-in projects: it loads the built add-in into an
+    isolated AssemblyLoadContext, exactly like Office's COM host does, and drives real Excel/Word/PowerPoint.
+    Run (see README.md in this folder): dotnet run -c Release with optional add-in folder, app filter and e2e switch.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+  </PropertyGroup>
+
+</Project>
