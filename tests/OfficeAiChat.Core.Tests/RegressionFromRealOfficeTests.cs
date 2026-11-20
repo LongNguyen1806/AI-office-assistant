@@ -153,6 +153,49 @@ public sealed class RegressionFromRealOfficeTests : IDisposable
         Assert.Equal(dangerous, OfficeAiChat.Core.Scripting.OfficeScriptSecurityValidator.ContainsDangerousFormula(value));
     }
 
+    /// <summary>
+    /// In real Excel the agent's import script was refused because it used <c>File</c> as an anonymous-type
+    /// property name (<c>new { File = "cn8-2_inc01.acf", Sheet = "inc1" }</c>). A name the script declares itself
+    /// is not the type System.IO.File and must be allowed; real uses of System.IO.File stay blocked.
+    /// </summary>
+    [Theory]
+    [InlineData("var m = new[] { new { File = \"a.acf\", Sheet = \"inc1\" } }; Print(m[0].File);")]
+    [InlineData("var d = new System.Collections.Generic.Dictionary<string, string>(); Print(d.Count); var x = new { Directory = \"CK39\" }; Print(x.Directory);")]
+    [InlineData("void Show(string File) { Print(\"ok\"); } Show(File: \"a\");")]
+    public void Validator_AllowsForbiddenTypeNamesUsedAsOwnMemberNames(string code)
+    {
+        var (script, error) = OfficeAiChat.Adapters.Scripting.OfficeScriptRunner.ValidateAndCompile(code);
+
+        Assert.True(script is not null, error);
+    }
+
+    [Theory]
+    [InlineData("var m = new { File = File.ReadAllText(\"C:\\\\a.txt\") }; Print(m.File);")]
+    [InlineData("var m = new { Text = System.IO.File.ReadAllText(\"C:\\\\a.txt\") }; Print(m.Text);")]
+    [InlineData("Print(File.Exists(\"C:\\\\a.txt\"));")]
+    [InlineData("var n = Directory.GetFiles(\"C:\\\\\"); Print(n.Length);")]
+    public void Validator_StillBlocksRealUseOfFileSystemTypes(string code)
+    {
+        Assert.False(OfficeAiChat.Core.Scripting.OfficeScriptSecurityValidator.Validate(code).IsValid);
+    }
+
+    [Theory]
+    [InlineData(OfficeAppType.Word, true)]
+    [InlineData(OfficeAppType.Excel, true)]
+    [InlineData(OfficeAppType.PowerPoint, true)]
+    [InlineData(OfficeAppType.Excel, false)]
+    public void Rules_PutTheUsersRequestFirst_AndAskWhenInformationIsMissing(OfficeAppType app, bool toolMode)
+    {
+        var rules = PromptBuilder.BuildRules(app, toolMode);
+
+        Assert.Contains("[ƯU TIÊN SỐ 1 — LÀM ĐÚNG VIỆC NGƯỜI DÙNG YÊU CẦU, LÀM NGAY]", rules);
+        Assert.Contains("tìm định dạng mẫu", rules);
+        Assert.Contains("HỎI người dùng một câu ngắn", rules);
+        Assert.Contains("tính năng có sẵn của Office", rules);
+        Assert.True(rules.IndexOf("[ƯU TIÊN SỐ 1", StringComparison.Ordinal) <
+                    rules.IndexOf(toolMode ? "[LÀM VIỆC TRỰC TIẾP" : "QUY TẮC PHẢN HỒI BẮT BUỘC", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void ExcelSkill_NamesTheDefaultQuerySqlTable()
     {

@@ -427,7 +427,7 @@ public static partial class OfficeScriptSecurityValidator
 
             case IdentifierNameSyntax id:
                 var text = id.Identifier.ValueText;
-                if (ForbiddenTypeOrNamespaceIdentifiers.Contains(text) && !IsMemberNameOfAccess(id))
+                if (ForbiddenTypeOrNamespaceIdentifiers.Contains(text) && !IsMemberNameOfAccess(id) && !IsNameOfDeclaredMember(id))
                 {
                     return $"Định danh '{text}' bị cấm trong Office script.";
                 }
@@ -473,6 +473,24 @@ public static partial class OfficeScriptSecurityValidator
     private static bool IsMemberNameOfAccess(IdentifierNameSyntax id)
     {
         return id.Parent is MemberAccessExpressionSyntax ma && ReferenceEquals(ma.Name, id);
+    }
+
+    /// <summary>
+    /// True when the identifier only names a member the script itself declares or sets — an anonymous-type
+    /// property (<c>new { File = x }</c>), an object-initializer member (<c>new T { File = x }</c>) or a named
+    /// argument (<c>File: x</c>). Such a name never refers to the type <c>System.IO.File</c>.
+    /// </summary>
+    private static bool IsNameOfDeclaredMember(IdentifierNameSyntax id)
+    {
+        return id.Parent switch
+        {
+            NameEqualsSyntax { Parent: AnonymousObjectMemberDeclaratorSyntax } => true,
+            NameColonSyntax => true,
+            AssignmentExpressionSyntax assignment when ReferenceEquals(assignment.Left, id) &&
+                assignment.Parent is InitializerExpressionSyntax init &&
+                init.IsKind(SyntaxKind.ObjectInitializerExpression) => true,
+            _ => false
+        };
     }
 
     private static bool IsStandalonePathClassUsage(IdentifierNameSyntax id)

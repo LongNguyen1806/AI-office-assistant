@@ -13,7 +13,7 @@ public sealed class AppSettings
     };
 
     public string AgyExecutablePath { get; set; } = ResolveDefaultAgyPath();
-    public string DefaultModel { get; set; } = "gemini-4-hydrogen-medium";
+    public string DefaultModel { get; set; } = "gemini-3.8-flash-medium";
     public string DefaultEffort { get; set; } = string.Empty;
     public int TimeoutSeconds { get; set; } = 300;
     public int RetentionMaxDays { get; set; } = 30;

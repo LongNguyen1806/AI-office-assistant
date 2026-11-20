@@ -135,16 +135,24 @@ internal static class EndToEndScenarios
                     var copy = Path.Combine(Path.GetTempPath(), "OfficeAiAcf_" + Guid.NewGuid().ToString("N"));
                     tempDirs.Add(copy);
                     Directory.CreateDirectory(copy);
-                    var files = Directory.GetFiles(acfFolder, "*.acf");
-                    foreach (var f in files)
+                    // Copy every file (the real folder also holds an earlier result workbook, which once made the
+                    // agent spend minutes studying other files instead of importing).
+                    foreach (var f in Directory.GetFiles(acfFolder))
                     {
-                        File.Copy(f, Path.Combine(copy, Path.GetFileName(f)));
+                        if (!Path.GetFileName(f).StartsWith("~$", StringComparison.Ordinal))
+                        {
+                            File.Copy(f, Path.Combine(copy, Path.GetFileName(f)));
+                        }
                     }
 
+                    var files = Directory.GetFiles(copy, "*.acf");
                     var sheetsBefore = (int)wb.Worksheets.Count;
                     dynamic ctrl = NewController();
                     ctrl.SetLinkedFolder(copy);
-                    dynamic result = Send(ctrl, $"Thêm số liệu của {files.Length} file acf trong thư mục liên kết vào Excel. Mỗi file 1 sheet, tên sheet là tên file.");
+                    var started = DateTime.UtcNow;
+                    dynamic result = Send(ctrl, $"đọc thư mục có {files.Length} file acf. là số đo của inclinometer. thêm số liệu {files.Length} file này vào file excel. mỗi file 1 sheet. từ inc1 đến inc{files.Length}");
+                    var elapsed = DateTime.UtcNow - started;
+                    Check(elapsed < TimeSpan.FromMinutes(4), $"the import took {elapsed.TotalSeconds:F0} s (the agent is wandering instead of doing the request)");
                     var added = (int)wb.Worksheets.Count - sheetsBefore;
                     Check((bool)result.AutoApplied, "the import was not applied to the workbook");
                     Check(added >= files.Length, $"only {added} new sheet(s) for {files.Length} files");
