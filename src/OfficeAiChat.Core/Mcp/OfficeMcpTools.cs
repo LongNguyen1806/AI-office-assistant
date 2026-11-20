@@ -66,6 +66,8 @@ public sealed class OfficeMcpTools
 
     private IReadOnlyList<McpTool> BuildTools()
     {
+        var excelHelpers = _adapter.AppType == OfficeAppType.Excel ? " " + PromptBuilder.ExcelToolkitReference : string.Empty;
+
         static JsonObject Schema(params (string Name, string Type, string Description, string[]? Enum)[] props)
         {
             var properties = new JsonObject();
@@ -103,7 +105,7 @@ public sealed class OfficeMcpTools
                 "Chạy code C# CHỈ ĐỌC trên tài liệu đang mở và trả về những gì Print(...) in ra. Dùng khi cần dữ liệu " +
                 "chưa có trong office_read_document (công thức, sheet khác, chuỗi biểu đồ...). Biến có sẵn: app, doc, selection, " +
                 "targetRange, Print(object), xl (Excel), ReadLinkedFile(\"tên_file\") và ListLinkedFiles() để đọc file của thư mục liên kết. " +
-                "Không được gán/sửa gì trong tài liệu.",
+                "Không được gán/sửa gì trong tài liệu. Không dùng công cụ này để thử từng mảnh code trước khi sửa." + excelHelpers,
                 Schema(("code", "string", "Code C# top-level, chỉ đọc.", null)),
                 (args, ct) => RunAsync(async () =>
                 {
@@ -120,8 +122,8 @@ public sealed class OfficeMcpTools
                 "thêm sheet/slide, mục lục...). Biến có sẵn: app, doc, selection, targetRange, Print(object), Highlight(range), " +
                 "xl (Excel), ReadLinkedFile(\"tên_file\") trả về nội dung chữ của một file trong thư mục liên kết và ListLinkedFiles() " +
                 "liệt kê các file đó (dùng để NHẬP dữ liệu file vào tài liệu trong một lần chạy). " +
-                "Nếu lỗi, tài liệu được khôi phục nguyên trạng và bạn nhận thông báo lỗi để sửa code rồi gọi lại. " +
-                "Dùng Print(...) để báo kết quả thật (ví dụ số dòng đã ghi).",
+                "Nếu lỗi, tài liệu được khôi phục nguyên trạng và bạn nhận thông báo lỗi để sửa code rồi gọi lại — vì vậy hãy viết " +
+                "thẳng script HOÀN CHỈNH và chạy, không cần thử trước. Dùng Print(...) để báo kết quả thật (ví dụ số dòng đã ghi)." + excelHelpers,
                 Schema(("code", "string", "Code C# top-level, chỉ tham số vị trí, số nguyên thay cho enum.", null)),
                 (args, ct) => RunAsync(async () =>
                 {

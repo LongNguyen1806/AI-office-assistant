@@ -102,6 +102,7 @@ public static partial class PromptBuilder
             sb.AppendLine("- Mỗi yêu cầu của người dùng là MỘT lượt: tự đọc → tự sửa → báo kết quả, không hỏi lại khi yêu cầu đã rõ.");
             sb.AppendLine("- Việc thông thường chỉ cần vài lần gọi công cụ. Nếu đã gọi khoảng 8 lần (kể cả run_command) mà tài liệu chưa được sửa gì, dừng tìm hiểu: làm ngay bằng office_run_script, hoặc hỏi người dùng điều còn thiếu.");
             sb.AppendLine("- Tiết kiệm bước: tin nhắn đã kèm [BỐ CỤC & NGỮ CẢNH TÀI LIỆU ĐANG MỞ] tại lúc gửi, nên chỉ gọi office_read_document / office_query khi THIẾU dữ liệu. Gộp các thay đổi vào ÍT lần gọi office_run_script nhất. Chỉ đọc lại để kiểm chứng khi thay đổi phức tạp; với thay đổi đơn giản, kết quả công cụ trả về là đủ.");
+            sb.AppendLine("- VIẾT THẲNG SCRIPT HOÀN CHỈNH: office_run_script tự khôi phục tài liệu khi lỗi, nên chạy thử bằng chính script đầy đủ là an toàn và nhanh nhất. KHÔNG dùng office_query để thử từng mảnh code (thử tách dòng, thử parse số, kiểm tra biến có tồn tại không...). Không dò môi trường bằng reflection/GetType: mọi biến và hàm có sẵn đã được liệt kê trong mô tả công cụ. Code chạy với using System, System.Linq, System.Collections.Generic, System.Text; parse số thì dùng double.TryParse(s, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var v).");
             sb.AppendLine("- Công cụ báo lỗi thì tài liệu đã được khôi phục: đọc thông báo, sửa code rồi gọi lại (tối đa 3 lần); vẫn lỗi thì nói rõ cho người dùng.");
             sb.AppendLine("- Câu trả lời cuối cùng chỉ báo những gì công cụ THẬT SỰ đã làm (dựa trên kết quả công cụ trả về), ngắn gọn bằng tiếng Việt. Hỏi đáp/phân tích thì trả lời trực tiếp bằng Markdown, không cần gọi công cụ sửa.");
             sb.AppendLine("- KHÔNG viết thẻ <office_edit>/<office_script>/<office_query> trong câu trả lời: chúng không được chạy ở chế độ này.");
@@ -192,7 +193,7 @@ public static partial class PromptBuilder
                 sb.AppendLine($"Các file ({linkedFiles.Count}): {NeutralizeUntrusted(string.Join(", ", linkedFiles))}");
             }
 
-            sb.AppendLine("(Đưa dữ liệu các file này vào tài liệu bằng ReadLinkedFile(\"tên_file\") ngay trong code của office_run_script / office_query — không cần tìm hay đọc gì khác trên máy. Đọc các file @ten_file được nhắc nếu có.)");
+            sb.AppendLine("(Chỉ dùng những file mà yêu cầu cần; file khác trong danh sách — ví dụ file kết quả cũ — thì KHÔNG mở, trừ khi người dùng nhắc tới. Đọc nội dung file bằng ReadLinkedFile(\"tên_file\") ngay trong code của office_run_script / office_query — không cần tìm hay đọc gì khác trên máy. Đọc các file @ten_file được nhắc nếu có.)");
             sb.AppendLine();
         }
 
@@ -225,6 +226,28 @@ public static partial class PromptBuilder
     /// <summary>
     /// Detailed reference for the add-in's fast Excel toolkit <c>xl</c>; agy loads it only when the model needs it.
     /// </summary>
+    /// <summary>
+    /// Every public method of the Excel helper <c>xl</c> (OfficeAiChat.Adapters.Scripting.ExcelScriptToolkit) with
+    /// its parameters, shown in the Office tool descriptions so the agent never has to probe <c>xl</c>.
+    /// A unit test keeps this list in sync with the class.
+    /// </summary>
+    public const string ExcelToolkitReference =
+        "Hàm của xl (Excel): " +
+        "xl.GetOrCreateSheet(string name, bool clearIfExists=false) → sheet (tạo mới ở cuối nếu chưa có); " +
+        "xl.WriteValues(topLeftCellOrRange, object[,] data) → số ô đã ghi (ghi cả mảng 2D một lần); " +
+        "xl.ReadValues(range) / xl.ReadFormulas(range) → object[,]; " +
+        "xl.WriteFormulas(topLeft, string[,] formulas, bool useFormula2=true); xl.SetFormula2(cellOrRange, string formula); " +
+        "xl.LastUsedRow(sheet, int column=1); xl.ColName(int index) → \"A\"; xl.ColIndex(string name) → 1; " +
+        "xl.SortRange(range, int columnIndex=1, bool ascending=true, bool hasHeader=true); xl.FilterRange(range, int columnIndex, string criteria); xl.ClearFilter(sheet); " +
+        "xl.CreatePivotTable(sourceRange, destCell, string[] rowFields, string[] colFields, string[] valueFields, string tableName=null); " +
+        "xl.CreateChart(sheet, int chartType=75, double left=240, double top=20, double width=480, double height=320, string title=null) → chart; " +
+        "xl.AddSeries(chart, string name, xRange, yRange, bool secondaryAxis=false); " +
+        "xl.ConfigureAxis(chart, bool isValueAxis, bool isSecondary=false, bool reverseOrder=false, double? min, double? max, double? majorUnit, bool crossesAtMax=false, string title=null); " +
+        "xl.InspectChart(chart); xl.SetupPrintPage(sheet, bool landscape=true, int fitToWidth=1, int fitToHeight=0, string titleRows=null); " +
+        "xl.InspectSchema(rangeOrSheet, int? headerRows=null); xl.QuerySql(string sql, rangeOrSheet) (bảng tên data) hoặc xl.QuerySql(sql, \"t1\", sheet1, \"t2\", sheet2); " +
+        "xl.FindFormulaErrors(rangeOrSheet); xl.FindHardcodedInFormulaColumns(rangeOrSheet, int? headerRows=null); " +
+        "xl.ReconcileTables(left, right, string keyColumn, string[] compareColumns=null, double numericTolerance=1e-6).";
+
     public static string BuildExcelAdvancedSkill()
     {
         var sb = new StringBuilder();

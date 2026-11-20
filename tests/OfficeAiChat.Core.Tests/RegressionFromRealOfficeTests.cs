@@ -196,6 +196,55 @@ public sealed class RegressionFromRealOfficeTests : IDisposable
                     rules.IndexOf(toolMode ? "[LÀM VIỆC TRỰC TIẾP" : "QUY TẮC PHẢN HỒI BẮT BUỘC", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// In real Excel the agent spent ~9 tool calls probing (does xl exist, reflection over xl, does TryParse work)
+    /// before writing the import script. The tool descriptions now list every xl method, and the rules say to run the
+    /// complete script directly because a failing script is rolled back.
+    /// </summary>
+    [Fact]
+    public void ExcelToolkitReference_ListsEveryPublicMethodOfXl()
+    {
+        var names = typeof(OfficeAiChat.Adapters.Scripting.ExcelScriptToolkit)
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Where(m => !m.IsSpecialName)
+            .Select(m => m.Name)
+            .Distinct()
+            .ToList();
+
+        Assert.NotEmpty(names);
+        foreach (var name in names)
+        {
+            Assert.Contains("xl." + name + "(", PromptBuilder.ExcelToolkitReference);
+        }
+    }
+
+    [Theory]
+    [InlineData(OfficeAppType.Excel, true)]
+    [InlineData(OfficeAppType.Word, false)]
+    public void OfficeTools_DescribeXlForExcel_AndSayToRunTheWholeScript(OfficeAppType app, bool expectXl)
+    {
+        var adapter = new Mock<IOfficeAdapter>();
+        adapter.SetupGet(a => a.AppType).Returns(app);
+        var tools = new OfficeAiChat.Core.Mcp.OfficeMcpTools(adapter.Object).Tools;
+
+        var script = tools.Single(t => t.Name == "office_run_script").Description;
+        var query = tools.Single(t => t.Name == "office_query").Description;
+        Assert.Contains("script HOÀN CHỈNH", script);
+        Assert.Contains("thử từng mảnh code", query);
+        Assert.Equal(expectXl, script.Contains("xl.WriteValues(", StringComparison.Ordinal));
+        Assert.Equal(expectXl, query.Contains("xl.GetOrCreateSheet(", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ToolModeRules_SayToRunTheCompleteScript_WithoutProbing()
+    {
+        var rules = PromptBuilder.BuildRules(OfficeAppType.Excel, toolMode: true);
+
+        Assert.Contains("VIẾT THẲNG SCRIPT HOÀN CHỈNH", rules);
+        Assert.Contains("reflection", rules);
+        Assert.Contains("CultureInfo.InvariantCulture", rules);
+    }
+
     [Fact]
     public void ExcelSkill_NamesTheDefaultQuerySqlTable()
     {
