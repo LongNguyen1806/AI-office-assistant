@@ -237,7 +237,6 @@ public sealed class SessionManager : ISessionStore
             var filePath = GetSessionFilePath(session.Id);
             var json = JsonSerializer.Serialize(session, JsonOptions);
             WriteAllTextAtomic(filePath, json);
-            AddToLedgerLocked(session.AgyConversationId);
             var fileSize = new FileInfo(filePath).Length;
 
             var index = LoadOrRebuildIndexLocked();
@@ -281,19 +280,44 @@ public sealed class SessionManager : ISessionStore
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(agyConversationId))
-        {
-            using (EnterIndexLock())
-            {
-                AddToLedgerLocked(agyConversationId);
-            }
-        }
-
-        // The deleted session's conversation is now unreferenced, so the ledger cleanup removes it (and retries
-        // later if agy still holds it).
-        PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero, onlyId: agyConversationId);
+        DeleteOwnedConversation(agyConversationId);
         PurgeOrphanOfficeConversations();
         return existed || removed > 0;
+    }
+
+    public void RecordCreatedAgyConversation(string agyConversationId)
+    {
+        using (EnterIndexLock())
+        {
+            AddToLedgerLocked(agyConversationId);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the agy conversation of a session that was just removed: through the ledger when the add-in recorded
+    /// creating it (retried later if agy still holds it), otherwise only if it carries the Office AI signature.
+    /// </summary>
+    private void DeleteOwnedConversation(string? agyConversationId)
+    {
+        if (string.IsNullOrWhiteSpace(agyConversationId))
+        {
+            return;
+        }
+
+        bool inLedger;
+        using (EnterIndexLock())
+        {
+            inLedger = ReadLedgerLocked().Contains(agyConversationId.Trim(), StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (inLedger)
+        {
+            PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero, onlyId: agyConversationId);
+        }
+        else
+        {
+            TryDeleteAgyConversation(agyConversationId);
+        }
     }
 
     /// <summary>Conversations touched more recently than this are never treated as orphans (a turn may be running).</summary>
@@ -344,7 +368,7 @@ public sealed class SessionManager : ISessionStore
                     continue;
                 }
 
-                var match = ListOfficeConversations(dbPath)
+                var match = ListOfficeConversations(dbPath, officeOnly: false)
                     .FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
                 if (match.Id is not null)
                 {
@@ -358,8 +382,8 @@ public sealed class SessionManager : ISessionStore
                 continue;
             }
 
-            // TryDeleteAgyConversation itself re-checks the Office AI signature in agy's database.
-            if (TryDeleteAgyConversation(id))
+            // Listed in this store's ledger = created by agy for this add-in, so ownership is proven.
+            if (TryDeleteAgyConversation(id, requireOfficeSignature: false))
             {
                 purged++;
                 gone.Add(id);
@@ -435,7 +459,7 @@ public sealed class SessionManager : ISessionStore
         }
     }
 
-    private static List<(string Id, DateTimeOffset LastModified)> ListOfficeConversations(string dbPath)
+    private static List<(string Id, DateTimeOffset LastModified)> ListOfficeConversations(string dbPath, bool officeOnly = true)
     {
         var result = new List<(string, DateTimeOffset)>();
         var db = IntPtr.Zero;
@@ -461,7 +485,7 @@ public sealed class SessionManager : ISessionStore
                     var preview = ReadColumnUtf8(stmt, 1);
                     var title = ReadColumnUtf8(stmt, 2);
                     var isOffice = IsOfficeAiText(preview) || IsOfficeAiText(title);
-                    if (!isOffice || !Guid.TryParseExact(id.Trim(), "D", out _))
+                    if ((officeOnly && !isOffice) || !Guid.TryParseExact(id.Trim(), "D", out _))
                     {
                         continue;
                     }
@@ -530,15 +554,12 @@ public sealed class SessionManager : ISessionStore
             SaveIndexLocked(remaining);
         }
 
-        using (EnterIndexLock())
+        foreach (var agyId in agyIdsToDelete)
         {
-            foreach (var agyId in agyIdsToDelete)
-            {
-                AddToLedgerLocked(agyId);
-            }
+            DeleteOwnedConversation(agyId);
         }
 
-        PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero);
+        PurgeOrphanOfficeConversations();
         return count;
     }
 
@@ -617,17 +638,9 @@ public sealed class SessionManager : ISessionStore
             }
         }
 
-        using (EnterIndexLock())
+        foreach (var agyId in agyIdsToDelete)
         {
-            foreach (var agyId in agyIdsToDelete)
-            {
-                AddToLedgerLocked(agyId);
-            }
-        }
-
-        if (agyIdsToDelete.Count > 0)
-        {
-            PurgeOrphanOfficeConversations(minAge: TimeSpan.Zero);
+            DeleteOwnedConversation(agyId);
         }
 
         return deleted;
@@ -638,7 +651,15 @@ public sealed class SessionManager : ISessionStore
     /// (1) exact UUID v4 format validation, (2) session ownership ID only, and
     /// (3) Office AI prompt signature verification inside conversation_summaries.db.
     /// </summary>
-    public bool TryDeleteAgyConversation(string? agyConversationId)
+    public bool TryDeleteAgyConversation(string? agyConversationId) =>
+        TryDeleteAgyConversation(agyConversationId, requireOfficeSignature: true);
+
+    /// <param name="requireOfficeSignature">
+    /// False only for conversations listed in this store's ledger: the add-in recorded them when agy created them
+    /// for it, which proves ownership even when agy titles the conversation itself (ACP sessions get an AI-written
+    /// title instead of the first prompt line).
+    /// </param>
+    private bool TryDeleteAgyConversation(string? agyConversationId, bool requireOfficeSignature)
     {
         if (string.IsNullOrWhiteSpace(agyConversationId)
             || !Guid.TryParseExact(agyConversationId.Trim(), "D", out var guid))
@@ -662,7 +683,7 @@ public sealed class SessionManager : ISessionStore
                 continue;
             }
 
-            var (aborted, deletedRow) = TryDeleteFromSummariesDb(dbPath, normalizedId);
+            var (aborted, deletedRow) = TryDeleteFromSummariesDb(dbPath, normalizedId, requireOfficeSignature);
             if (aborted)
             {
                 continue;
@@ -716,7 +737,7 @@ public sealed class SessionManager : ISessionStore
         return deletedAny;
     }
 
-    private static (bool Aborted, bool DeletedRow) TryDeleteFromSummariesDb(string dbPath, string normalizedId)
+    private static (bool Aborted, bool DeletedRow) TryDeleteFromSummariesDb(string dbPath, string normalizedId, bool requireOfficeSignature)
     {
         var db = IntPtr.Zero;
         try
@@ -741,14 +762,15 @@ public sealed class SessionManager : ISessionStore
                 var stepRc = NativeSqlite.Step(checkStmt);
                 if (stepRc != NativeSqlite.SqliteRow)
                 {
-                    return (true, false);
+                    // No summary row yet: an owned conversation still has files to remove.
+                    return requireOfficeSignature ? (true, false) : (false, false);
                 }
 
                 var preview = ReadColumnUtf8(checkStmt, 0);
                 var title = ReadColumnUtf8(checkStmt, 1);
                 var isOfficeConversation = IsOfficeAiText(preview) || IsOfficeAiText(title);
 
-                if (!isOfficeConversation)
+                if (requireOfficeSignature && !isOfficeConversation)
                 {
                     return (true, false);
                 }

@@ -367,7 +367,36 @@ public sealed class SessionManagerTests : IDisposable
         Assert.DoesNotContain(deletedSessionConv, ledger);
         Assert.DoesNotContain(orphanOld, ledger);
         Assert.Contains(orphanRecent, ledger); // retried by a later cleanup
-        Assert.Contains(referenced, ledger);
+    }
+
+    [Fact]
+    public void DeleteSession_RemovesAcpConversationWithAiWrittenTitle_ButNeverAnUnlistedLookalike()
+    {
+        var sessionsDir = Path.Combine(_tempDir, "sessions_acp");
+        var agyRoot = Path.Combine(_tempDir, "mock_agy_acp");
+        Directory.CreateDirectory(agyRoot);
+        var ours = Guid.NewGuid().ToString("D");
+        var notOurs = Guid.NewGuid().ToString("D");
+        var dbPath = CreateMockSummariesDb(agyRoot, [
+            (ours, "Excel Cell Value Update", "Excel Cell Value Update"),     // ACP: agy writes its own title
+            (notOurs, "Excel Cell Value Update", "Excel Cell Value Update")   // same look, but never created for this store
+        ]);
+        var oursFiles = CreateMockConversationArtifacts(agyRoot, ours);
+        var otherFiles = CreateMockConversationArtifacts(agyRoot, notOurs);
+
+        var manager = new SessionManager(sessionsDir, maxMessagesPerSession: 10, agyRootDirectories: [agyRoot]);
+        var session = manager.CreateNewSession(@"D:\Book.xlsx", OfficeAppType.Excel);
+        session.AgyConversationId = ours;
+        manager.RecordCreatedAgyConversation(ours); // agy created it for this add-in
+        manager.SaveSession(session);
+
+        manager.DeleteSession(session.Id);
+
+        Assert.False(SummaryRowExists(dbPath, ours));
+        Assert.False(File.Exists(oursFiles.DbPath));
+        Assert.True(SummaryRowExists(dbPath, notOurs));
+        Assert.True(File.Exists(otherFiles.DbPath));
+        Assert.False(manager.TryDeleteAgyConversation(notOurs), "direct delete still requires the Office AI signature");
     }
 
     private static string CreateMockSummariesDb(

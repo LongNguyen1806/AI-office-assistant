@@ -155,4 +155,10 @@ public interface ISessionStore
     int ApplyRetentionPolicy(int maxAgeDays, int maxSessionCount);
     IReadOnlyList<SessionSummary> ListSessions();
     long GetTotalStorageBytes();
+
+    /// <summary>
+    /// Records that agy has just created this conversation for the add-in. Only conversations recorded here are
+    /// cleaned up without re-checking their content signature.
+    /// </summary>
+    void RecordCreatedAgyConversation(string agyConversationId) { }
 }

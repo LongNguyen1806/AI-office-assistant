@@ -445,6 +445,11 @@ public sealed class ChatController
         {
             if (!string.IsNullOrEmpty(ev.ConversationId))
             {
+                if (!string.Equals(session.AgyConversationId, ev.ConversationId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _sessionStore.RecordCreatedAgyConversation(ev.ConversationId);
+                }
+
                 session.AgyConversationId = ev.ConversationId;
             }
 

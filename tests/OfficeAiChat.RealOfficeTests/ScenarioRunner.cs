@@ -68,7 +68,8 @@ internal sealed class ScenarioRunner
         }
 
         t.GetAwaiter().GetResult();
-        return ((dynamic)t).Result;
+        var resultProperty = t.GetType().GetProperty("Result");
+        return resultProperty is null || resultProperty.PropertyType.Name == "VoidTaskResult" ? null! : resultProperty.GetValue(t)!;
     }
 
     /// <summary>Asserts a ScriptExecutionResult succeeded and returns its output.</summary>

@@ -121,6 +121,47 @@ internal static class EndToEndScenarios
                 });
             }
 
+            runner.Run("A01 ACP + MCP: Gemini tự gọi công cụ Office, sửa ô A1 trong MỘT lượt", () =>
+            {
+                dynamic ws = wb.Worksheets[1];
+                ws.Range["A1"].Value2 = "AAA";
+                dynamic tools = host.CreateCore("OfficeAiChat.Core.Mcp.OfficeMcpTools", (object)adapter);
+                dynamic server = host.CreateCore("OfficeAiChat.Core.Mcp.McpHttpServer", "office", tools.Tools);
+                server.Start();
+                dynamic acp = host.CreateCore("OfficeAiChat.Core.Acp.AgyAcpRunner", new Func<string>(() => agyExe), null);
+                var workspace = Path.Combine(sessionsDir, "acp-ws");
+                Directory.CreateDirectory(workspace);
+                try
+                {
+                    var endpointType = host.Core.GetType("OfficeAiChat.Core.Acp.McpServerEndpoint", true)!;
+                    var endpoint = Activator.CreateInstance(endpointType, "office", (string)server.Url, (string)server.Token);
+                    var requestType = host.Core.GetType("OfficeAiChat.Core.Acp.AgentTurnRequest", true)!;
+                    var request = Activator.CreateInstance(requestType,
+                        "[Office AI · Excel]\n\nDùng các công cụ office_* (MCP server \"office\") để làm việc trực tiếp trên workbook đang mở.\n\n" +
+                        "[YÊU CẦU NGƯỜI DÙNG]\nĐọc ô A1 của sheet đang mở rồi sửa chữ AAA thành BBB.",
+                        (string)settings.DefaultModel, null, workspace, null, false, endpoint, 600);
+
+                    tools.BeginTurn(null);
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    dynamic turn = Await(acp.RunTurnAsync((dynamic)request, null, CancellationToken.None));
+                    sw.Stop();
+                    dynamic summary = tools.EndTurn();
+
+                    try { store.TryDeleteAgyConversation((string)turn.SessionId); } catch { }
+                    Console.WriteLine($"        AI: {Shorten((string)turn.Text)}");
+                    Console.WriteLine($"        {sw.Elapsed.TotalSeconds:0.0}s · agy khởi động {acp.ProcessStarts} lần · sửa {summary.EditCount} lần · " +
+                                      $"token vào {turn.Usage?.InputTokens} (cache {turn.Usage?.CachedReadTokens}) ra {turn.Usage?.OutputTokens}");
+                    Check((string?)ws.Range["A1"].Value2 == "BBB", $"A1 = {ws.Range["A1"].Value2}");
+                    Check((int)acp.ProcessStarts == 1, $"agy started {acp.ProcessStarts} times");
+                    Check((int)summary.EditCount >= 1, "no edit tool was called");
+                }
+                finally
+                {
+                    Await(acp.DisposeAsync().AsTask());
+                    Await(server.DisposeAsync().AsTask());
+                }
+            });
+
             runner.Run("X03 Xóa phiên → xóa luôn hội thoại agy của phiên đó", () =>
             {
                 foreach (var id in sessionIds)
