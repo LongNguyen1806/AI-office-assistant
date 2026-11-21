@@ -97,7 +97,7 @@ public static partial class PromptBuilder
             ? "- Chỉ sửa trong vùng ghim: dùng office_edit_text (action=replace) cho câu chữ, hoặc office_run_script thao tác trên `targetRange` (biến này chính là vùng ghim). KHÔNG sửa đoạn, ô, sheet hay slide khác."
             : "- Chỉ sửa trong vùng ghim: dùng <office_edit action=\"replace\"> cho câu chữ, hoặc <office_script> thao tác trên `targetRange` (biến này chính là vùng ghim). KHÔNG sửa đoạn, ô, sheet hay slide khác.");
         sb.AppendLine("- Được ĐỌC phần khác của tài liệu khi cần để làm đúng (ví dụ tham chiếu ô khác trong công thức, giữ văn phong thống nhất với đoạn trước), nhưng không ghi vào đó.");
-        sb.AppendLine("- Chỉ sửa ra ngoài vùng ghim khi người dùng nói rõ (\"cả trang\", \"toàn bộ tài liệu\", \"các sheet khác\", \"thêm sheet mới\", \"chèn bên dưới\"...). Khi đó nói rõ trong câu trả lời là đã sửa những phần nào ngoài vùng ghim.");
+        sb.AppendLine("- Chỉ sửa ra ngoài vùng ghim khi người dùng nói rõ (\"cả trang\", \"toàn bộ tài liệu\", \"các sheet khác\", \"thêm sheet mới\", \"chèn bên dưới\"...).");
         sb.AppendLine();
         if (toolMode)
         {
