@@ -471,12 +471,17 @@
       letter-spacing: 0.04em;
       color: var(--btn-blue-bottom);
     }
+    .pinned-quote-main { min-width: 0; flex: 1; }
     .pinned-quote-text {
       font-size: 11px;
       color: var(--text-secondary);
       line-height: 1.35;
       overflow-wrap: anywhere;
       word-break: break-word;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
     }
 
     .md-body p { margin: 0 0 6px; }
@@ -709,19 +714,51 @@
     .btn-pin:hover { background: linear-gradient(180deg, #FFFFFF 20%, #D4E2FF 100%); }
     .btn-pin:active { transform: translateY(1px); box-shadow: none; }
 
-    .pin-preview-box {
+    .pin-loc-text {
+      font-size: 9.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Pinned content: short chip, full text in a popup on hover / focus / tap */
+    .pin-hover-target { cursor: help; border-radius: 6px; }
+    .pin-hover-target:focus-visible { outline: 2px solid var(--btn-blue-bottom); outline-offset: 2px; }
+    .pin-bar.pinned .pin-bar-left { flex: 1; }
+    .pin-meta.pin-hover-target { flex: 1; }
+
+    .pin-popup {
+      position: fixed;
+      z-index: 1000;
       display: none;
+      max-width: min(380px, calc(100vw - 16px));
+      max-height: min(50vh, 320px);
+      overflow-y: auto;
       background: #FFFFFF;
       border: 1.5px solid var(--stroke-ink);
       border-radius: 10px;
-      padding: 6px 9px;
-      font-size: 11px;
-      color: var(--text-secondary);
-      max-height: 80px;
-      overflow-y: auto;
-      white-space: pre-wrap;
+      padding: 7px 10px 8px;
+      box-shadow: 0 6px 18px rgba(40, 46, 84, 0.22);
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--text-heading);
     }
-    .pin-preview-box.show { display: block; }
+    .pin-popup.show { display: block; }
+    .pin-popup-head {
+      font-size: 9.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--btn-blue-bottom);
+      margin-bottom: 4px;
+    }
+    .pin-popup-body {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      user-select: text;
+    }
 
     .mention-dropdown {
       display: none;
@@ -999,19 +1036,17 @@
               <div class="pin-thumb-box" aria-hidden="true">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
               </div>
-              <div class="pin-meta">
+              <div id="pinMeta" class="pin-meta">
                 <span id="pinLabel" class="pin-label-text">Chưa ghim vùng chọn</span>
+                <span id="pinLoc" class="pin-loc-text" style="display:none;"></span>
               </div>
             </div>
             <div class="pin-bar-actions">
               <button id="btnPinSelection" class="btn-pin" title="Lấy đoạn đang tô đen trong tài liệu">Ghim vùng chọn</button>
-              <button id="btnPreviewPin" class="btn-xs" style="display:none;">Xem trước</button>
               <button id="btnUnpin" class="btn-xs" style="display:none;" title="Bỏ ghim">×</button>
             </div>
           </div>
         </div>
-
-        <div id="pinPreviewBox" class="pin-preview-box"></div>
 
         <!-- Double-Ring Pill Input Box -->
         <div class="input-box">
@@ -1124,9 +1159,96 @@
     const btnSend = document.getElementById('btnSend');
     const pinBar = document.getElementById('pinBar');
     const pinLabel = document.getElementById('pinLabel');
-    const btnPreviewPin = document.getElementById('btnPreviewPin');
+    const pinLoc = document.getElementById('pinLoc');
+    const pinMeta = document.getElementById('pinMeta');
     const btnUnpin = document.getElementById('btnUnpin');
-    const pinPreviewBox = document.getElementById('pinPreviewBox');
+    let currentPinText = null;
+
+    // One shared popup shows the full pinned text for the composer chip and for sent bubbles.
+    // Fixed positioning keeps it from being clipped by the scrolling chat list. Text is set with
+    // textContent only, so document content can never become HTML here.
+    const pinPopup = document.createElement('div');
+    pinPopup.id = 'pinPopup';
+    pinPopup.className = 'pin-popup';
+    pinPopup.setAttribute('role', 'tooltip');
+    document.body.appendChild(pinPopup);
+    let pinPopupAnchor = null;
+    let pinPopupHideTimer = null;
+
+    function pinSnippet(text) {
+      return (text || '').replace(/\s+/g, ' ').trim();
+    }
+
+    function showPinPopup(anchor) {
+      if (!anchor._pinFullText) return;
+      clearTimeout(pinPopupHideTimer);
+      if (pinPopupAnchor && pinPopupAnchor !== anchor) pinPopupAnchor.removeAttribute('aria-describedby');
+      pinPopupAnchor = anchor;
+      const head = document.createElement('div');
+      head.className = 'pin-popup-head';
+      head.textContent = anchor._pinHeading || 'Nội dung đã ghim';
+      const body = document.createElement('div');
+      body.className = 'pin-popup-body';
+      body.textContent = anchor._pinFullText;
+      pinPopup.replaceChildren(head, body);
+      pinPopup.classList.add('show');
+      pinPopup.scrollTop = 0;
+
+      // Above the anchor when there is room (the composer sits at the bottom), otherwise below.
+      const margin = 8;
+      const r = anchor.getBoundingClientRect();
+      const p = pinPopup.getBoundingClientRect();
+      let top = r.top - p.height - 6;
+      if (top < margin) top = Math.min(r.bottom + 6, window.innerHeight - p.height - margin);
+      const left = Math.min(Math.max(margin, r.left), window.innerWidth - p.width - margin);
+      pinPopup.style.top = Math.max(margin, top) + 'px';
+      pinPopup.style.left = Math.max(margin, left) + 'px';
+      anchor.setAttribute('aria-describedby', 'pinPopup');
+    }
+
+    function hidePinPopup() {
+      clearTimeout(pinPopupHideTimer);
+      pinPopup.classList.remove('show');
+      if (pinPopupAnchor) pinPopupAnchor.removeAttribute('aria-describedby');
+      pinPopupAnchor = null;
+    }
+
+    function hidePinPopupSoon() {
+      clearTimeout(pinPopupHideTimer);
+      pinPopupHideTimer = setTimeout(hidePinPopup, 180);
+    }
+
+    function attachPinPopup(el, fullText, heading) {
+      el._pinFullText = fullText;
+      el._pinHeading = heading;
+      el.tabIndex = 0;
+      if (el._pinPopupBound) return;
+      el._pinPopupBound = true;
+      el.addEventListener('mouseenter', () => showPinPopup(el));
+      el.addEventListener('mouseleave', hidePinPopupSoon);
+      el.addEventListener('focus', () => showPinPopup(el));
+      el.addEventListener('blur', hidePinPopupSoon);
+      el.addEventListener('click', () => showPinPopup(el)); // touch / pen
+    }
+
+    function detachPinPopup(el) {
+      el._pinFullText = null;
+      el.removeAttribute('tabindex');
+      if (pinPopupAnchor === el) hidePinPopup();
+    }
+
+    // Moving the mouse from the chip into the popup keeps it open, so long text can be scrolled and copied.
+    pinPopup.addEventListener('mouseenter', () => clearTimeout(pinPopupHideTimer));
+    pinPopup.addEventListener('mouseleave', hidePinPopupSoon);
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') hidePinPopup(); });
+    document.addEventListener('mousedown', e => {
+      if (pinPopupAnchor && !pinPopup.contains(e.target) && !pinPopupAnchor.contains(e.target)) hidePinPopup();
+    });
+    // A chip inside the chat list moves when the list scrolls; the composer chip does not.
+    chatMessages.addEventListener('scroll', () => {
+      if (pinPopupAnchor && chatMessages.contains(pinPopupAnchor)) hidePinPopup();
+    });
+    window.addEventListener('resize', hidePinPopup);
     const mentionDropdown = document.getElementById('mentionDropdown');
     const inlineAlert = document.getElementById('inlineAlert');
     const inlineAlertText = document.getElementById('inlineAlertText');
@@ -1286,19 +1408,26 @@
 
     function applyPinUI(pin) {
       if (!pin) {
+        currentPinText = null;
         pinBar.classList.remove('pinned');
         pinLabel.textContent = 'Chưa ghim vùng chọn';
-        btnPreviewPin.style.display = 'none';
+        pinLoc.textContent = '';
+        pinLoc.style.display = 'none';
         btnUnpin.style.display = 'none';
-        pinPreviewBox.classList.remove('show');
-        pinPreviewBox.textContent = '';
+        pinMeta.classList.remove('pin-hover-target');
+        detachPinPopup(pinMeta);
         return;
       }
+      currentPinText = pin.text || '';
       pinBar.classList.add('pinned');
-      pinLabel.textContent = `Đã ghim (${pin.appType}): ${pin.wordCount} từ`;
-      btnPreviewPin.style.display = 'inline-block';
+      pinLabel.textContent = '❝ ' + (pinSnippet(pin.text) || '(vùng trống)');
+      const where = [pin.appType, pin.locationLabel].filter(Boolean).join(' · ');
+      pinLoc.textContent = [where, `${pin.wordCount} từ`].filter(Boolean).join(' · ');
+      pinLoc.style.display = '';
       btnUnpin.style.display = 'inline-block';
-      pinPreviewBox.textContent = pin.text;
+      pinMeta.classList.add('pin-hover-target');
+      attachPinPopup(pinMeta, currentPinText, where ? `Đã ghim · ${where}` : 'Nội dung đã ghim');
+      if (pinPopupAnchor === pinMeta) showPinPopup(pinMeta);
     }
 
     function renderHistoryMessages(messages) {
@@ -1333,10 +1462,15 @@
     function appendUserBubble(text, pinnedSnippet) {
       const div = document.createElement('div');
       div.className = 'msg user';
-      const tag = pinnedSnippet
-        ? `<div class="pinned-quote-card"><div class="pinned-thumb" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div><div><div class="pinned-quote-title">Đã ghim</div><div class="pinned-quote-text">"${escapeHtml(pinnedSnippet.slice(0, 50))}${pinnedSnippet.length > 50 ? '...' : ''}"</div></div></div>`
-        : '';
-      div.innerHTML = `<div class="msg-role">Bạn</div><div class="bubble-wrap"><div class="msg-bubble">${tag}${escapeHtml(text)}</div>${USER_TAIL_SVG}</div>`;
+      div.innerHTML = `<div class="msg-role">Bạn</div><div class="bubble-wrap"><div class="msg-bubble">${escapeHtml(text)}</div>${USER_TAIL_SVG}</div>`;
+      if (pinnedSnippet) {
+        const card = document.createElement('div');
+        card.className = 'pinned-quote-card pin-hover-target';
+        card.innerHTML = '<div class="pinned-thumb" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div><div class="pinned-quote-main"><div class="pinned-quote-title">Đã ghim</div><div class="pinned-quote-text"></div></div>';
+        card.querySelector('.pinned-quote-text').textContent = '❝ ' + pinSnippet(pinnedSnippet);
+        attachPinPopup(card, pinnedSnippet, 'Nội dung đã ghim');
+        div.querySelector('.msg-bubble').prepend(card);
+      }
       chatMessages.appendChild(div);
       chatMessages.scrollTop = chatMessages.scrollHeight;
     }
@@ -1560,7 +1694,7 @@
     // UI Actions
     document.getElementById('btnPinSelection').onclick = () => postToHost('pinSelection');
     btnUnpin.onclick = () => postToHost('unpinSelection');
-    btnPreviewPin.onclick = () => pinPreviewBox.classList.toggle('show');
+
     document.getElementById('btnPickFolder').onclick = () => postToHost('pickFolder');
     document.getElementById('btnPickFile').onclick = () => postToHost('pickFile');
     document.getElementById('toggleFolderCtx').onchange = (e) => postToHost('toggleFolderContext', { enabled: e.target.checked });
@@ -1712,7 +1846,7 @@
         showAlert('Vui lòng nhập yêu cầu.');
         return;
       }
-      const pinnedText = pinBar.classList.contains('pinned') ? pinPreviewBox.textContent : null;
+      const pinnedText = pinBar.classList.contains('pinned') ? currentPinText : null;
       appendUserBubble(text, pinnedText);
       chatInput.value = '';
       state.rawAiText = '';
