@@ -276,3 +276,43 @@ public sealed class RegressionFromRealOfficeTests : IDisposable
         yield return new AgyStreamEvent(text, "conv-1", null, true);
     }
 }
+
+/// <summary>
+/// agy's auto-updater starts a background process (at most every 15 minutes) that flashes a console window
+/// over Office. Every agy process the add-in starts must carry the variable that turns the check off —
+/// with the value "true", the only value agy accepts (checked against agy 1.5.13: "1" is ignored).
+/// </summary>
+public sealed class AgyEnvironmentTests
+{
+    [Fact]
+    public void AddInEnvironment_DisablesAgyAutoUpdate_ForThatProcessOnly()
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("agy.exe");
+
+        OfficeAiChat.Core.Agy.AgyCliClient.ApplyAddInEnvironment(psi);
+
+        Assert.Equal("AGY_CLI_DISABLE_AUTO_UPDATE", OfficeAiChat.Core.Agy.AgyCliClient.DisableAutoUpdateVariable);
+        Assert.Equal("true", psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+        Assert.Null(Environment.GetEnvironmentVariable("AGY_CLI_DISABLE_AUTO_UPDATE"));
+    }
+
+    [Theory]
+    [InlineData("src/OfficeAiChat.Core/Agy/AgyCliClient.cs", 2)]
+    [InlineData("src/OfficeAiChat.Core/Acp/AgyAcpRunner.cs", 1)]
+    public void EveryAgyProcessStart_AppliesTheAddInEnvironment(string relativePath, int expectedStarts)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "OfficeAiChat.slnx")))
+        {
+            dir = dir.Parent;
+        }
+
+        Assert.NotNull(dir);
+        var code = File.ReadAllText(Path.Combine(dir!.FullName, relativePath));
+        var starts = System.Text.RegularExpressions.Regex.Matches(code, @"new ProcessStartInfo\b").Count;
+        var applied = System.Text.RegularExpressions.Regex.Matches(code, @"ApplyAddInEnvironment\(psi\)").Count;
+
+        Assert.Equal(expectedStarts, starts);
+        Assert.Equal(starts, applied);
+    }
+}

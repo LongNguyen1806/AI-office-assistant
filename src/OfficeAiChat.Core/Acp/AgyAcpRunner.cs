@@ -103,6 +103,7 @@ public sealed class AgyAcpRunner : IAgentRunner
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            OfficeAiChat.Core.Agy.AgyCliClient.ApplyAddInEnvironment(psi);
             psi.ArgumentList.Add("acp");
             psi.ArgumentList.Add("--log-file");
             psi.ArgumentList.Add(_logFilePath);

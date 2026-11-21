@@ -461,6 +461,7 @@ public sealed partial class AgyCliClient : IAgyClient
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        ApplyAddInEnvironment(psi);
 
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("stream-json");
@@ -522,6 +523,7 @@ public sealed partial class AgyCliClient : IAgyClient
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        ApplyAddInEnvironment(psi);
         psi.ArgumentList.Add("models");
 
         using var process = new Process { StartInfo = psi };
@@ -633,6 +635,20 @@ public sealed partial class AgyCliClient : IAgyClient
     }
 
     public const string RulesFileName = "GEMINI.md";
+
+    /// <summary>
+    /// agy's auto-updater starts a separate background process at most every 15 minutes, and that process
+    /// briefly shows a console window over Office. agy reads this variable (value must be "true") and then
+    /// skips the check. It is set only for the agy processes the add-in starts, so agy used on its own
+    /// still updates itself.
+    /// </summary>
+    public const string DisableAutoUpdateVariable = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+    /// <summary>Environment settings for every agy process the add-in starts.</summary>
+    public static void ApplyAddInEnvironment(ProcessStartInfo psi)
+    {
+        psi.Environment[DisableAutoUpdateVariable] = "true";
+    }
 
     /// <summary>
     /// Writes the add-in's customization files (relative path → content) into &lt;root&gt;/&lt;profile&gt;/ and returns that folder.
