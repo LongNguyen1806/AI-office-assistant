@@ -19,6 +19,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\OfficeAiChat.Core\OfficeAiChat.Core.csproj" />
     <ProjectReference Include="..\..\src\OfficeAiChat.Adapters\OfficeAiChat.Adapters.csproj" />
+    <ProjectReference Include="..\..\src\OfficeAiChat.UI\OfficeAiChat.UI.csproj" />
   </ItemGroup>
 
 </Project>
