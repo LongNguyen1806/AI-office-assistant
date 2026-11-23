@@ -12,8 +12,14 @@ namespace OfficeAiChat.Adapters.Scripting;
 public sealed partial class ExcelScriptToolkit
 {
     private const int XlUp = -4162;
-    private const int MaxTableRows = 10000;
-    private const int MaxTableCols = 60;
+
+    /// <summary>Cells read at most per scan (FindFormulaErrors, QuerySql, InspectSchema...); beyond it the result says what was skipped.</summary>
+    private const long MaxScanCells = 3_000_000;
+    private const int MaxScanCols = 250;
+
+    /// <summary>Rows/columns loaded into SQL; larger tables are reported as truncated, never silently cut.</summary>
+    private const int MaxTableRows = 200_000;
+    private const int MaxTableCols = MaxScanCols;
     private const int MaxQueryResultRows = 200;
     private const int MaxQueryScanRows = 10000;
 
@@ -25,7 +31,8 @@ public sealed partial class ExcelScriptToolkit
     [GeneratedRegex(@"/\*[\s\S]*?\*/|--[^\r\n]*|'(?:''|[^'])*'", RegexOptions.Compiled)]
     private static partial Regex SqlCommentsAndLiteralsRegex();
 
-    [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|LOAD_EXTENSION)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    // REPLACE is refused only as a statement ("REPLACE INTO"); replace(x, a, b) is SQLite's string function.
+    [GeneratedRegex(@"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE(?!\s*\()|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|LOAD_EXTENSION)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex ForbiddenSqlKeywordsRegex();
 
     public ExcelScriptToolkit(dynamic excelApp, Action<object>? onBeforeRangeWrite = null, bool isReadOnly = false, object? workbook = null)
@@ -40,22 +47,22 @@ public sealed partial class ExcelScriptToolkit
     private dynamic Workbook => _workbook ?? _excelApp.ActiveWorkbook;
 
     /// <summary>
-    /// Rejects cell content that would make Excel reach outside the workbook (WEBSERVICE, IMAGE, RTD, CALL, DDE...).
+    /// Cell content that would make Excel act outside the workbook: a formula that runs a program is refused, one that
+    /// fetches from outside (WEBSERVICE, IMAGE, another workbook...) waits for the user's decision. Plain text that
+    /// merely mentions such functions is not a formula and passes. Arrays are checked (and, for "ghi dạng chữ",
+    /// rewritten with a leading apostrophe) in place.
     /// </summary>
-    private static void EnsureSafeCellContent(object? value)
+    private static T EnsureSafeCellContent<T>(T value)
     {
         switch (value)
         {
-            case string text when OfficeAiChat.Core.Scripting.OfficeScriptSecurityValidator.ContainsDangerousFormula(text):
-                throw new InvalidOperationException(
-                    "Công thức truy cập bên ngoài workbook (WEBSERVICE, IMAGE, RTD, CALL, DDE...) bị cấm vì lý do an toàn.");
+            case string text:
+                return (T)(object)OfficeAiChat.Core.Scripting.ActiveContentGate.Inspect(text, OfficeAiChat.Core.Scripting.ActiveContentContext.Cell);
             case Array array:
-                foreach (var item in array)
-                {
-                    EnsureSafeCellContent(item);
-                }
-
-                break;
+                OfficeAiChat.Core.Scripting.ActiveContentGate.InspectArray(array, OfficeAiChat.Core.Scripting.ActiveContentContext.Cell);
+                return value;
+            default:
+                return value;
         }
     }
 
@@ -97,6 +104,7 @@ public sealed partial class ExcelScriptToolkit
         var sum = 0;
         foreach (var ch in columnName.Trim().ToUpperInvariant())
         {
+            ScriptKeepAlive.Pulse();
             if (ch is < 'A' or > 'Z')
             {
                 throw new ArgumentException($"Tên cột không hợp lệ: {columnName}");
@@ -155,30 +163,104 @@ public sealed partial class ExcelScriptToolkit
 
         if (!HasAnyMergedCell(dest))
         {
-            dest.Value2 = rows == 1 && cols == 1 ? data[0, 0] : data;
+            dest.Value2 = rows == 1 && cols == 1 ? data[0, 0] : ToVariantArray(data);
+            ApplyDateFormats(dest, data);
             return rows * cols;
         }
 
-        var written = 0;
-        dynamic sheet = dest.Worksheet;
-        int startRow = (int)dest.Row;
-        int startCol = (int)dest.Column;
-        for (var r = 0; r < rows; r++)
+        var written = WriteAroundMerges((object)dest, rows, cols, (r, c) => data[r, c], (target, value) => target.Value2 = value);
+        ApplyDateFormats(dest, data);
+        return written;
+    }
+
+    /// <summary>
+    /// Value2 stores a DateTime as its serial number (46355) and leaves the cell "General", so it would show as a
+    /// number: give such cells a date format (with time when there is one), unless the cell already has a format.
+    /// </summary>
+    private static void ApplyDateFormats(dynamic dest, Array data)
+    {
+        int rows = data.GetLength(0);
+        int cols = data.GetLength(1);
+        int r0 = data.GetLowerBound(0);
+        int c0 = data.GetLowerBound(1);
+        for (var c = 0; c < cols; c++)
         {
-            for (var c = 0; c < cols; c++)
+            ScriptKeepAlive.Pulse();
+            // One COM call per run of consecutive date cells in the column (a whole date column is one call).
+            var r = 0;
+            while (r < rows)
             {
-                dynamic cell = sheet.Cells[startRow + r, startCol + c];
-                if (IsNonTopLeftMergedCell(cell))
+                if (data.GetValue(r0 + r, c0 + c) is not DateTime)
                 {
+                    r++;
                     continue;
                 }
 
-                cell.Value2 = data[r, c];
-                written++;
+                var start = r;
+                var hasTime = false;
+                while (r < rows && data.GetValue(r0 + r, c0 + c) is DateTime d)
+                {
+                    hasTime |= d.TimeOfDay != TimeSpan.Zero;
+                    r++;
+                }
+
+                try
+                {
+                    dynamic run = dest.Worksheet.Range[dest.Cells[start + 1, c + 1], dest.Cells[r, c + 1]];
+                    object? current = run.NumberFormat; // DBNull/null when the run mixes formats
+                    if (current is string fmt && (fmt.Length == 0 || string.Equals(fmt, "General", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        run.NumberFormat = hasTime ? "dd/mm/yyyy hh:mm" : "dd/mm/yyyy";
+                    }
+                }
+                catch
+                {
+                    // Formatting is cosmetic: never fail the write over it.
+                }
             }
         }
+    }
 
-        return written;
+    /// <summary>
+    /// Writes text that must stay text — code samples, lines starting with = + - @ (decorators, diff lines, formulas
+    /// shown as examples) — into cells formatted as Text ("@"), so Excel never turns them into formulas or #NAME?.
+    /// </summary>
+    public int WriteText(dynamic rangeOrTopLeft, string?[,] texts)
+    {
+        EnsureWritable(nameof(WriteText));
+        int rows = texts.GetLength(0);
+        int cols = texts.GetLength(1);
+        if (rows == 0 || cols == 0)
+        {
+            return 0;
+        }
+
+        dynamic topLeft = rangeOrTopLeft.Cells[1, 1];
+        dynamic dest = rows == 1 && cols == 1 ? topLeft : topLeft.Resize[rows, cols];
+        _onBeforeRangeWrite?.Invoke((object)dest);
+        dest.NumberFormat = "@";
+
+        if (!HasAnyMergedCell(dest))
+        {
+            dest.Value2 = rows == 1 && cols == 1 ? (object)(texts[0, 0] ?? string.Empty) : ToVariantArray(texts);
+            return rows * cols;
+        }
+
+        return WriteAroundMerges((object)dest, rows, cols, (r, c) => texts[r, c] ?? string.Empty, (target, value) => target.Value2 = value);
+    }
+
+    /// <summary>Writes each line of <paramref name="multiLineText"/> into its own cell down one column, as text.</summary>
+    public int WriteText(dynamic topLeft, string multiLineText)
+    {
+        var lines = (multiLineText ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        var block = new string?[lines.Length, 1];
+        for (var i = 0; i < lines.Length; i++)
+        {
+            ScriptKeepAlive.Pulse();
+            block[i, 0] = lines[i];
+        }
+
+        return WriteText(topLeft, block);
     }
 
     public int WriteFormulas(dynamic rangeOrTopLeft, string?[,] formulas, bool useFormula2 = true)
@@ -198,83 +280,100 @@ public sealed partial class ExcelScriptToolkit
 
         if (!HasAnyMergedCell(dest))
         {
-            object? payload = rows == 1 && cols == 1 ? formulas[0, 0] : formulas;
+            object? payload = rows == 1 && cols == 1 ? formulas[0, 0] : ToVariantArray(formulas);
             AssignFormulaPayload(dest, payload, useFormula2);
             return rows * cols;
         }
 
-        var written = 0;
-        dynamic sheet = dest.Worksheet;
-        int startRow = (int)dest.Row;
-        int startCol = (int)dest.Column;
-        for (var r = 0; r < rows; r++)
-        {
-            for (var c = 0; c < cols; c++)
-            {
-                dynamic cell = sheet.Cells[startRow + r, startCol + c];
-                if (IsNonTopLeftMergedCell(cell))
-                {
-                    continue;
-                }
-
-                AssignFormulaPayload(cell, formulas[r, c] ?? string.Empty, useFormula2);
-                written++;
-            }
-        }
-
-        return written;
+        return WriteAroundMerges((object)dest, rows, cols, (r, c) => formulas[r, c] ?? string.Empty, (target, value) => AssignFormulaPayload(target, value, useFormula2));
     }
 
     public void SetFormula2(dynamic cellOrRange, string formula)
     {
         EnsureWritable(nameof(SetFormula2));
-        EnsureSafeCellContent(formula);
+        formula = EnsureSafeCellContent(formula);
         _onBeforeRangeWrite?.Invoke((object)cellOrRange);
         AssignFormulaPayload(cellOrRange, formula, useFormula2: true);
     }
 
     /// <summary>
-    /// Scans a sheet or range for Excel formula errors (#DIV/0!, #VALUE!, #REF!, #NAME?, #NUM!, #N/A, #NULL!).
+    /// Scans a sheet or range (all areas) for Excel formula errors (#DIV/0!, #VALUE!, #REF!, #NAME?, #NUM!, #N/A, #NULL!).
     /// </summary>
     public string FindFormulaErrors(dynamic rangeOrSheet)
     {
         dynamic rng = ResolveRange((object)rangeOrSheet);
-        dynamic sheet = rng.Worksheet;
-        string sheetName = Convert.ToString((object?)sheet.Name) ?? "Sheet1";
-        int startRow = (int)rng.Row;
-        int startCol = (int)rng.Column;
-        int rawRows = Math.Min(MaxTableRows, (int)rng.Rows.Count);
-        int rawCols = Math.Min(MaxTableCols, (int)rng.Columns.Count);
+        int areaCount = 1;
+        try { areaCount = Math.Max(1, (int)rng.Areas.Count); } catch { areaCount = 1; }
 
-        object?[,] values = ReadRange2D(rng, rawRows, rawCols, useFormula: false);
-        object?[,] formulas = ReadRange2D(rng, rawRows, rawCols, useFormula: true);
+        string sheetName = "Sheet1";
+        try { sheetName = Convert.ToString((object?)rng.Worksheet.Name) ?? "Sheet1"; } catch { }
 
         var errors = new List<string>();
-        for (var r = 0; r < rawRows; r++)
+        var notScanned = new List<string>();
+        long budget = MaxScanCells;
+        for (var a = 1; a <= areaCount; a++)
         {
-            for (var c = 0; c < rawCols; c++)
+            ScriptKeepAlive.Pulse();
+            dynamic area = areaCount > 1 ? rng.Areas[a] : rng;
+            dynamic sheet = area.Worksheet;
+            string areaSheetName = Convert.ToString((object?)sheet.Name) ?? sheetName;
+            int startRow = (int)area.Row;
+            int startCol = (int)area.Column;
+            int totalRows = (int)area.Rows.Count;
+            int totalCols = (int)area.Columns.Count;
+            int rawCols = Math.Min(totalCols, MaxScanCols);
+            int rawRows = (int)Math.Min(totalRows, Math.Max(0, budget / Math.Max(1, rawCols)));
+            if (rawRows < totalRows || rawCols < totalCols)
             {
-                var errCode = TryGetExcelErrorCode(values[r, c]);
-                if (errCode is null)
-                {
-                    continue;
-                }
+                notScanned.Add(rawRows == 0
+                    ? $"{areaSheetName}!{Convert.ToString((object?)area.Address[false, false])}"
+                    : $"{areaSheetName}: chỉ quét {rawRows:N0}/{totalRows:N0} dòng, {rawCols}/{totalCols} cột");
+            }
 
-                var addr = $"{sheetName}!{ColName(startCol + c)}{startRow + r}";
-                var formulaText = FormatScalar(formulas[r, c]);
-                errors.Add($"{addr} (_excel_row={startRow + r}) | {errCode} | Công thức: {formulaText}");
+            if (rawRows == 0)
+            {
+                continue;
+            }
+
+            budget -= (long)rawRows * rawCols;
+            object?[,] values = ReadRange2D(area, rawRows, rawCols, useFormula: false);
+            object?[,] formulas = ReadRange2D(area, rawRows, rawCols, useFormula: true);
+
+            for (var r = 0; r < rawRows; r++)
+            {
+                ScriptKeepAlive.Pulse();
+                for (var c = 0; c < rawCols; c++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    var addr = $"{areaSheetName}!{ColName(startCol + c)}{startRow + r}";
+                    var errCode = TryGetExcelErrorCode(values[r, c]);
+                    if (errCode is not null)
+                    {
+                        errors.Add($"{addr} (_excel_row={startRow + r}) | {errCode} | Công thức: {FormatScalar(formulas[r, c])}");
+                    }
+                    else if (IsFormulaStoredAsText(values[r, c]))
+                    {
+                        // A formula that Excel kept as text (cell formatted as Text, or written as a string array):
+                        // it shows "=A1+B1" instead of a result.
+                        errors.Add($"{addr} (_excel_row={startRow + r}) | CÔNG THỨC DẠNG CHỮ (không tính) | Nội dung: {FormatScalar(values[r, c])} → đặt NumberFormat=\"General\" rồi ghi lại bằng .Formula");
+                    }
+                }
             }
         }
 
+        var scanNote = notScanned.Count == 0
+            ? string.Empty
+            : $"\n⚠ Vùng quá lớn, phần chưa quét: {string.Join("; ", notScanned)}. Hãy gọi lại cho từng vùng nhỏ hơn.";
         if (errors.Count == 0)
         {
-            return $"Không phát hiện lỗi công thức nào trong {sheetName}!{Convert.ToString((object?)rng.Address[false, false]) ?? "A1"}.";
+            return $"Không phát hiện lỗi công thức nào trong {sheetName}!{Convert.ToString((object?)rng.Address[false, false]) ?? "A1"}.{scanNote}";
         }
 
         var sb = new StringBuilder();
         sb.AppendLine($"Phát hiện {errors.Count} ô lỗi công thức trong {sheetName}:");
         foreach (var line in errors.Take(MaxQueryResultRows))
         {
+            ScriptKeepAlive.Pulse();
             sb.AppendLine("- " + line);
         }
 
@@ -283,7 +382,7 @@ public sealed partial class ExcelScriptToolkit
             sb.AppendLine($"... (còn {errors.Count - MaxQueryResultRows} ô lỗi khác).");
         }
 
-        return sb.ToString().TrimEnd();
+        return sb.ToString().TrimEnd() + scanNote;
     }
 
     /// <summary>
@@ -296,8 +395,13 @@ public sealed partial class ExcelScriptToolkit
         string sheetName = Convert.ToString((object?)sheet.Name) ?? "Sheet1";
         int startRow = (int)rng.Row;
         int startCol = (int)rng.Column;
-        int rawRows = Math.Min(MaxTableRows, (int)rng.Rows.Count);
-        int rawCols = Math.Min(MaxTableCols, (int)rng.Columns.Count);
+        int totalRows = (int)rng.Rows.Count;
+        int totalCols = (int)rng.Columns.Count;
+        int rawCols = Math.Min(MaxScanCols, totalCols);
+        int rawRows = (int)Math.Min(totalRows, MaxScanCells / 2 / Math.Max(1, rawCols)); // values + formulas
+        var truncatedNote = rawRows < totalRows || rawCols < totalCols
+            ? $"\n⚠ Vùng quá lớn: chỉ quét {rawRows:N0}/{totalRows:N0} dòng, {rawCols}/{totalCols} cột."
+            : string.Empty;
 
         object?[,] values = ReadRange2D(rng, rawRows, rawCols, useFormula: false);
         object?[,] formulas = ReadRange2D(rng, rawRows, rawCols, useFormula: true);
@@ -308,8 +412,11 @@ public sealed partial class ExcelScriptToolkit
             return $"Vùng {sheetName} không có dữ liệu.";
         }
 
-        var headerCount = DetermineHeaderRowCount(values, firstNonEmpty, lastNonEmpty, rawCols, headerRows);
-        var dataStart = firstNonEmpty + headerCount;
+        var headerStart = headerRows.HasValue ? firstNonEmpty : SkipTitleRows(values, firstNonEmpty, lastNonEmpty, rawCols);
+        var headerCount = headerRows.HasValue
+            ? DetermineHeaderRowCount(values, firstNonEmpty, lastNonEmpty, rawCols, headerRows)
+            : CountHeaderRows(sheet, values, headerStart, lastNonEmpty, startRow, startCol, rawCols);
+        var dataStart = headerStart + headerCount;
         if (dataStart > lastNonEmpty)
         {
             return $"Vùng {sheetName} không có dòng dữ liệu dưới tiêu đề.";
@@ -318,11 +425,13 @@ public sealed partial class ExcelScriptToolkit
         var findings = new List<string>();
         for (var c = 0; c < rawCols; c++)
         {
+            ScriptKeepAlive.Pulse();
             var formulaCount = 0;
             var staticRows = new List<(int RowIdx, string Val)>();
 
             for (var r = dataStart; r <= lastNonEmpty; r++)
             {
+                ScriptKeepAlive.Pulse();
                 if (IsEmptyCell(values[r, c]) && IsEmptyCell(formulas[r, c]))
                 {
                     continue;
@@ -344,6 +453,7 @@ public sealed partial class ExcelScriptToolkit
                 var colLetter = ColName(startCol + c);
                 foreach (var (rowIdx, val) in staticRows)
                 {
+                    ScriptKeepAlive.Pulse();
                     var excelRow = startRow + rowIdx;
                     findings.Add($"{sheetName}!{colLetter}{excelRow} (_excel_row={excelRow}) | Cột {colLetter} có {formulaCount} công thức nhưng ô này là giá trị tĩnh: \"{val}\"");
                 }
@@ -352,17 +462,18 @@ public sealed partial class ExcelScriptToolkit
 
         if (findings.Count == 0)
         {
-            return $"Không phát hiện ô nhập tĩnh bất thường trong các cột công thức của {sheetName}.";
+            return $"Không phát hiện ô nhập tĩnh bất thường trong các cột công thức của {sheetName}.{truncatedNote}";
         }
 
         var sb = new StringBuilder();
         sb.AppendLine($"Phát hiện {findings.Count} ô giá trị tĩnh nằm trong cột công thức ({sheetName}):");
         foreach (var line in findings.Take(MaxQueryResultRows))
         {
+            ScriptKeepAlive.Pulse();
             sb.AppendLine("- " + line);
         }
 
-        return sb.ToString().TrimEnd();
+        return sb.ToString().TrimEnd() + truncatedNote;
     }
 
     /// <summary>
@@ -390,6 +501,7 @@ public sealed partial class ExcelScriptToolkit
         {
             foreach (var col in compareColumns)
             {
+                ScriptKeepAlive.Pulse();
                 int lIdx = FindColumnIndex(left.Columns, col);
                 int rIdx = FindColumnIndex(right.Columns, col);
                 if (lIdx >= 0 && rIdx >= 0)
@@ -402,6 +514,7 @@ public sealed partial class ExcelScriptToolkit
         {
             for (var li = 0; li < left.Columns.Count; li++)
             {
+                ScriptKeepAlive.Pulse();
                 if (li == leftKeyIdx)
                 {
                     continue;
@@ -420,6 +533,7 @@ public sealed partial class ExcelScriptToolkit
         var leftDuplicates = new List<string>();
         foreach (var row in left.Rows)
         {
+            ScriptKeepAlive.Pulse();
             var key = FormatScalar(row.Values[leftKeyIdx]);
             if (string.IsNullOrWhiteSpace(key))
             {
@@ -436,6 +550,7 @@ public sealed partial class ExcelScriptToolkit
         var rightDuplicates = new List<string>();
         foreach (var row in right.Rows)
         {
+            ScriptKeepAlive.Pulse();
             var key = FormatScalar(row.Values[rightKeyIdx]);
             if (string.IsNullOrWhiteSpace(key))
             {
@@ -455,6 +570,7 @@ public sealed partial class ExcelScriptToolkit
 
         foreach (var (key, lRow) in leftMap)
         {
+            ScriptKeepAlive.Pulse();
             if (!rightMap.TryGetValue(key, out var rRow))
             {
                 onlyLeft.Add($"Key=\"{key}\" ({left.SheetName} _excel_row={lRow.ExcelRow})");
@@ -464,6 +580,7 @@ public sealed partial class ExcelScriptToolkit
             var diffs = new List<string>();
             foreach (var (li, ri, colName) in comparePairs)
             {
+                ScriptKeepAlive.Pulse();
                 var lv = lRow.Values[li];
                 var rv = rRow.Values[ri];
                 if (!AreCellValuesEqual(lv, rv, numericTolerance))
@@ -484,6 +601,7 @@ public sealed partial class ExcelScriptToolkit
 
         foreach (var (key, rRow) in rightMap)
         {
+            ScriptKeepAlive.Pulse();
             if (!leftMap.ContainsKey(key))
             {
                 onlyRight.Add($"Key=\"{key}\" ({right.SheetName} _excel_row={rRow.ExcelRow})");
@@ -512,21 +630,12 @@ public sealed partial class ExcelScriptToolkit
     public dynamic GetOrCreateSheet(string name, bool clearIfExists = false)
     {
         EnsureWritable(nameof(GetOrCreateSheet));
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            throw new ArgumentException("Tên sheet không được để trống.", nameof(name));
-        }
-
-        var safeName = Regex.Replace(name.Trim(), @"[:\\/?*\[\]]", "_");
-        if (safeName.Length > 31)
-        {
-            safeName = safeName[..31];
-        }
-
+        var safeName = CleanSheetName(name);
         dynamic wb = Workbook;
         int count = (int)wb.Worksheets.Count;
         for (var i = 1; i <= count; i++)
         {
+            ScriptKeepAlive.Pulse();
             dynamic existing = wb.Worksheets[i];
             string existingName = Convert.ToString((object?)existing.Name) ?? string.Empty;
             if (string.Equals(existingName, safeName, StringComparison.OrdinalIgnoreCase))
@@ -548,6 +657,82 @@ public sealed partial class ExcelScriptToolkit
     }
 
     /// <summary>
+    /// A name Excel accepts for a sheet: ": \ / ? * [ ]" replaced by "_", no leading/trailing apostrophe, at most 31
+    /// characters, not the reserved "History". With <paramref name="unique"/> (default) a name already used by another
+    /// sheet of the workbook gets " (2)", " (3)"... so <c>ws.Name = xl.SafeSheetName(...)</c> never fails.
+    /// </summary>
+    public string SafeSheetName(string name, bool unique = true)
+    {
+        var safeName = CleanSheetName(name);
+        if (!unique)
+        {
+            return safeName;
+        }
+
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            dynamic sheets = Workbook.Sheets;
+            int count = (int)sheets.Count;
+            for (var i = 1; i <= count; i++)
+            {
+                ScriptKeepAlive.Pulse();
+                taken.Add(Convert.ToString((object?)sheets[i].Name) ?? string.Empty);
+            }
+        }
+        catch
+        {
+            return safeName;
+        }
+
+        if (!taken.Contains(safeName))
+        {
+            return safeName;
+        }
+
+        for (var n = 2; n < 1000; n++)
+        {
+            ScriptKeepAlive.Pulse();
+            var suffix = $" ({n})";
+            var candidate = (safeName.Length + suffix.Length > 31 ? safeName[..(31 - suffix.Length)].TrimEnd() : safeName) + suffix;
+            if (!taken.Contains(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return safeName;
+    }
+
+    private static string CleanSheetName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new ArgumentException("Tên sheet không được để trống.", nameof(name));
+        }
+
+        // Excel sheet names: no : \ / ? * [ ], not starting/ending with an apostrophe, at most 31 characters,
+        // and "History" is reserved.
+        var safeName = Regex.Replace(name.Trim(), @"[:\\/?*\[\]]", "_").Trim('\'').Trim();
+        if (safeName.Length > 31)
+        {
+            safeName = safeName[..31].TrimEnd('\'').TrimEnd();
+        }
+
+        if (safeName.Length == 0)
+        {
+            throw new ArgumentException($"Tên sheet '{name}' không hợp lệ.", nameof(name));
+        }
+
+        if (string.Equals(safeName, "History", StringComparison.OrdinalIgnoreCase))
+        {
+            safeName += "_";
+        }
+
+        return safeName;
+    }
+
+    /// <summary>
     /// Creates a PivotTable from a validated source range with non-empty column headers.
     /// </summary>
     public dynamic CreatePivotTable(
@@ -563,12 +748,26 @@ public sealed partial class ExcelScriptToolkit
         int cols = (int)sourceRange.Columns.Count;
         int startCol = (int)sourceRange.Column;
         object?[,] headerRow = ReadRange2D(sourceRange, 1, cols, useFormula: false);
+        var headerNames = new List<string>(cols);
         for (var c = 0; c < cols; c++)
         {
+            ScriptKeepAlive.Pulse();
             if (IsEmptyCell(headerRow[0, c]))
             {
                 throw new ArgumentException($"Vùng nguồn PivotTable phải có tiêu đề không rỗng ở tất cả các cột (cột {ColName(startCol + c)} đang trống).");
             }
+
+            headerNames.Add(FormatScalar(headerRow[0, c]));
+        }
+
+        // Excel only says "Unable to get the PivotFields property" for a wrong name: name it and list the valid ones.
+        var unknown = (rowFields ?? []).Concat(colFields ?? []).Concat(valueFields ?? [])
+            .Where(f => !headerNames.Contains(f?.Trim() ?? string.Empty, StringComparer.OrdinalIgnoreCase))
+            .ToList();
+        if (unknown.Count > 0)
+        {
+            throw new ArgumentException(
+                $"Không có trường {string.Join(", ", unknown.Select(f => $"'{f}'"))} trong dòng tiêu đề của vùng nguồn. Các trường có: {string.Join(", ", headerNames.Select(h => $"'{h}'"))}.");
         }
 
         dynamic wb = sourceRange.Worksheet.Parent;
@@ -582,6 +781,7 @@ public sealed partial class ExcelScriptToolkit
         {
             foreach (var f in rowFields)
             {
+                ScriptKeepAlive.Pulse();
                 dynamic pf = pt.PivotFields(f);
                 pf.Orientation = 1; // xlRowField
             }
@@ -591,6 +791,7 @@ public sealed partial class ExcelScriptToolkit
         {
             foreach (var f in colFields)
             {
+                ScriptKeepAlive.Pulse();
                 dynamic pf = pt.PivotFields(f);
                 pf.Orientation = 2; // xlColumnField
             }
@@ -600,6 +801,7 @@ public sealed partial class ExcelScriptToolkit
         {
             foreach (var f in valueFields)
             {
+                ScriptKeepAlive.Pulse();
                 dynamic pf = pt.PivotFields(f);
                 pt.AddDataField(pf, $"Tổng {f}", -4157); // -4157 = xlSum
             }
@@ -676,6 +878,106 @@ public sealed partial class ExcelScriptToolkit
         {
             ps.PrintTitleRows = titleRows;
         }
+    }
+
+    /// <summary>"#1F4E79" → the OLE BGR int Excel colors take.</summary>
+    public int HexColor(string hex) => ParseHexToOleBgr(hex);
+
+    /// <summary>
+    /// Styles a table in a handful of COM calls (a real run spent ~150 generated lines and a per-row loop on this):
+    /// header row colored/bold/centered, banded body rows (one conditional-format rule, no loop), thin borders,
+    /// optional bold total row, column auto-fit. Returns the range.
+    /// </summary>
+    public dynamic StyleTable(
+        dynamic range,
+        string headerBgHex = "#1F4E79",
+        string headerTextHex = "#FFFFFF",
+        string? stripeBgHex = "#F4F7FA",
+        bool totalRow = false,
+        string? fontName = null,
+        double? fontSize = null,
+        string borderHex = "#D7DEE8",
+        bool autoFitColumns = true)
+    {
+        EnsureWritable(nameof(StyleTable));
+        _onBeforeRangeWrite?.Invoke((object)range);
+        int rows = (int)range.Rows.Count;
+        int cols = (int)range.Columns.Count;
+
+        if (!string.IsNullOrWhiteSpace(fontName)) range.Font.Name = fontName;
+        if (fontSize is > 0) range.Font.Size = fontSize.Value;
+        range.VerticalAlignment = -4108; // xlCenter
+        range.Borders.LineStyle = 1;     // xlContinuous
+        range.Borders.Color = HexColor(borderHex);
+
+        dynamic header = range.Rows[1];
+        header.Interior.Color = HexColor(headerBgHex);
+        header.Font.Color = HexColor(headerTextHex);
+        header.Font.Bold = true;
+        header.HorizontalAlignment = -4108;
+        header.WrapText = true;
+
+        int bodyRows = rows - 1 - (totalRow ? 1 : 0);
+        if (bodyRows > 1 && !string.IsNullOrWhiteSpace(stripeBgHex))
+        {
+            dynamic body = range.Worksheet.Range(range.Cells[2, 1], range.Cells[1 + bodyRows, cols]);
+            int firstBodyRow = (int)body.Row;
+            dynamic band = body.FormatConditions.Add(2, Type.Missing, $"=MOD(ROW()-{firstBodyRow},2)=1"); // xlExpression
+            band.Interior.Color = HexColor(stripeBgHex);
+        }
+
+        if (totalRow && rows > 1)
+        {
+            dynamic total = range.Rows[rows];
+            total.Font.Bold = true;
+            total.Interior.Color = HexColor("#EBF1FA");
+            total.Borders[8].LineStyle = 1;   // xlEdgeTop
+            total.Borders[9].LineStyle = -4119; // xlEdgeBottom: xlDouble
+        }
+
+        if (autoFitColumns)
+        {
+            range.Columns.AutoFit();
+        }
+
+        return range;
+    }
+
+    /// <summary>
+    /// Title (and optional subtitle) merged across <paramref name="columns"/> columns from <paramref name="topLeft"/>:
+    /// banner colors, centered. Use above a table on a new sheet. Returns the title cell.
+    /// </summary>
+    public dynamic AddTitle(dynamic topLeft, string title, string? subtitle = null, int columns = 6, string bgHex = "#182B49", string textHex = "#FFFFFF")
+    {
+        EnsureWritable(nameof(AddTitle));
+        dynamic ws = topLeft.Worksheet;
+        int row = (int)topLeft.Row, col = (int)topLeft.Column;
+        dynamic block = ws.Range(ws.Cells[row, col], ws.Cells[row + (string.IsNullOrWhiteSpace(subtitle) ? 0 : 1), col + Math.Max(1, columns) - 1]);
+        _onBeforeRangeWrite?.Invoke((object)block);
+
+        dynamic titleRange = ws.Range(ws.Cells[row, col], ws.Cells[row, col + Math.Max(1, columns) - 1]);
+        titleRange.Merge();
+        titleRange.Value2 = title;
+        titleRange.Font.Bold = true;
+        titleRange.Font.Size = 14;
+        titleRange.Font.Color = HexColor(textHex);
+        titleRange.Interior.Color = HexColor(bgHex);
+        titleRange.HorizontalAlignment = -4108;
+        titleRange.VerticalAlignment = -4108;
+        titleRange.RowHeight = 30;
+
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            dynamic sub = ws.Range(ws.Cells[row + 1, col], ws.Cells[row + 1, col + Math.Max(1, columns) - 1]);
+            sub.Merge();
+            sub.Value2 = subtitle;
+            sub.Font.Italic = true;
+            sub.Font.Color = HexColor(bgHex);
+            sub.Interior.Color = HexColor("#D9E1F2");
+            sub.HorizontalAlignment = -4108;
+        }
+
+        return ws.Cells[row, col];
     }
 
     public dynamic CreateChart(
@@ -811,6 +1113,7 @@ public sealed partial class ExcelScriptToolkit
             sb.AppendLine($"Số chuỗi (Series): {count}");
             for (var i = 1; i <= count; i++)
             {
+                ScriptKeepAlive.Pulse();
                 dynamic ser = chart.SeriesCollection(i);
                 string sName = FormatScalar((object?)ser.Name);
                 string sFormula = FormatScalar((object?)ser.Formula);
@@ -867,10 +1170,17 @@ public sealed partial class ExcelScriptToolkit
         NormalizedExcelTable table = ExtractNormalizedTable("data", (object)rangeOrSheet, headerRows);
         var sb = new StringBuilder();
         sb.AppendLine($"Bảng: {table.SheetName}!{table.Address} | Tổng số dòng dữ liệu: {table.Rows.Count} (từ hàng {table.FirstDataExcelRow} đến {table.LastDataExcelRow})");
+        foreach (var note in table.Notes)
+        {
+            ScriptKeepAlive.Pulse();
+            sb.AppendLine(note);
+        }
+
         sb.AppendLine("Cấu trúc cột (Schema):");
         sb.AppendLine("SQL_Column | Excel_Col | Type | Header_Label");
         foreach (var col in table.Columns)
         {
+            ScriptKeepAlive.Pulse();
             sb.AppendLine($"{col.SqlName} | {col.ExcelCol} | {col.SqlType} | {col.DisplayHeader}");
         }
 
@@ -882,6 +1192,7 @@ public sealed partial class ExcelScriptToolkit
             sb.AppendLine("_excel_row | " + string.Join(" | ", table.Columns.Select(c => c.SqlName)));
             for (var i = 0; i < sampleCount; i++)
             {
+                ScriptKeepAlive.Pulse();
                 var row = table.Rows[i];
                 var cells = row.Values.Select(v => FormatScalar(v));
                 sb.AppendLine($"{row.ExcelRow} | {string.Join(" | ", cells)}");
@@ -933,6 +1244,7 @@ public sealed partial class ExcelScriptToolkit
         var map = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < namedTables.Length; i += 2)
         {
+            ScriptKeepAlive.Pulse();
             var name = Convert.ToString(namedTables[i]) ?? $"t{(i / 2) + 1}";
             map[name] = namedTables[i + 1];
         }
@@ -988,6 +1300,7 @@ public sealed partial class ExcelScriptToolkit
         var usedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in tableInputs)
         {
+            ScriptKeepAlive.Pulse();
             var baseName = SanitizeIdentifier(kv.Key, $"table_{normalizedTables.Count + 1}");
             var uniqueName = baseName;
             var suffix = 2;
@@ -1008,9 +1321,11 @@ public sealed partial class ExcelScriptToolkit
         {
             foreach (var tbl in normalizedTables)
             {
+                ScriptKeepAlive.Pulse();
                 var colDefs = new List<string> { "\"_excel_row\" INTEGER" };
                 foreach (var col in tbl.Columns)
                 {
+                    ScriptKeepAlive.Pulse();
                     colDefs.Add($"\"{col.SqlName}\" {col.SqlType}");
                 }
 
@@ -1029,12 +1344,14 @@ public sealed partial class ExcelScriptToolkit
                 {
                     foreach (var row in tbl.Rows)
                     {
+                        ScriptKeepAlive.Pulse();
                         NativeSqlite.Reset(insertStmt);
                         NativeSqlite.ClearBindings(insertStmt);
                         NativeSqlite.BindInt64(insertStmt, 1, row.ExcelRow);
 
                         for (var c = 0; c < tbl.Columns.Count; c++)
                         {
+                            ScriptKeepAlive.Pulse();
                             var val = row.Values[c];
                             BindCellValue(insertStmt, c + 2, val, tbl.Columns[c].SqlType);
                         }
@@ -1064,6 +1381,7 @@ public sealed partial class ExcelScriptToolkit
                 var colNames = new string[colCount];
                 for (var c = 0; c < colCount; c++)
                 {
+                    ScriptKeepAlive.Pulse();
                     var namePtr = NativeSqlite.ColumnName(queryStmt, c);
                     colNames[c] = namePtr == IntPtr.Zero ? $"col_{c + 1}" : Marshal.PtrToStringUTF8(namePtr) ?? $"col_{c + 1}";
                 }
@@ -1093,6 +1411,7 @@ public sealed partial class ExcelScriptToolkit
                         var vals = new string[colCount];
                         for (var c = 0; c < colCount; c++)
                         {
+                            ScriptKeepAlive.Pulse();
                             vals[c] = ReadSqliteColumn(queryStmt, c);
                         }
 
@@ -1110,6 +1429,16 @@ public sealed partial class ExcelScriptToolkit
 
                 var sb = new StringBuilder();
                 var totalLabel = scanCapped ? $"{totalRows}+" : totalRows.ToString(CultureInfo.InvariantCulture);
+                foreach (var tbl in normalizedTables)
+                {
+                    ScriptKeepAlive.Pulse();
+                    foreach (var note in tbl.Notes.Where(n => n.StartsWith('⚠') || !n.StartsWith("Dòng tiêu đề", StringComparison.Ordinal)))
+                    {
+                        ScriptKeepAlive.Pulse();
+                        sb.AppendLine($"[{tbl.TableName}] {note}");
+                    }
+                }
+
                 sb.AppendLine($"Kết quả SQL ({totalLabel} dòng):");
                 if (colCount > 0)
                 {
@@ -1118,6 +1447,7 @@ public sealed partial class ExcelScriptToolkit
 
                 foreach (var line in rowsOut)
                 {
+                    ScriptKeepAlive.Pulse();
                     sb.AppendLine(line);
                 }
 
@@ -1148,8 +1478,15 @@ public sealed partial class ExcelScriptToolkit
 
         int startRow = (int)rng.Row;
         int startCol = (int)rng.Column;
-        int rawRows = Math.Min(MaxTableRows, (int)rng.Rows.Count);
-        int rawCols = Math.Min(MaxTableCols, (int)rng.Columns.Count);
+        int totalRows = (int)rng.Rows.Count;
+        int totalCols = (int)rng.Columns.Count;
+        int rawCols = Math.Min(MaxTableCols, totalCols);
+        int rawRows = (int)Math.Min(Math.Min(MaxTableRows, totalRows), MaxScanCells / Math.Max(1, rawCols));
+        var notes = new List<string>();
+        if (rawRows < totalRows || rawCols < totalCols)
+        {
+            notes.Add($"⚠ Vùng quá lớn: chỉ nạp {rawRows:N0}/{totalRows:N0} dòng, {rawCols}/{totalCols} cột — kết quả (COUNT/SUM...) KHÔNG đầy đủ; hãy truy vấn từng vùng nhỏ hơn.");
+        }
 
         object?[,] values = ReadRange2D(rng, rawRows, rawCols, useFormula: false);
 
@@ -1159,10 +1496,42 @@ public sealed partial class ExcelScriptToolkit
             return new NormalizedExcelTable(tableName, sheetName, address, 0, 0, [], []);
         }
 
-        int headerCount = DetermineHeaderRowCount(values, firstNonEmpty, lastNonEmpty, rawCols, explicitHeaderRows);
+        // Titles above the table ("BẢNG TỶ GIÁ…", "Nguồn: … | Ngày: …") are not column headers.
+        int headerStart = firstNonEmpty;
+        if (!explicitHeaderRows.HasValue)
+        {
+            headerStart = SkipTitleRows(values, firstNonEmpty, lastNonEmpty, rawCols);
+            if (headerStart > firstNonEmpty)
+            {
+                notes.Add($"Bỏ qua {CountNonEmptyRows(values, firstNonEmpty, headerStart - 1, rawCols)} dòng tiêu đề/ghi chú phía trên (hàng {startRow + firstNonEmpty}–{startRow + headerStart - 1}).");
+            }
+        }
 
-        var headerEndRow = firstNonEmpty + headerCount - 1;
+        int headerCount = explicitHeaderRows.HasValue
+            ? DetermineHeaderRowCount(values, firstNonEmpty, lastNonEmpty, rawCols, explicitHeaderRows)
+            : CountHeaderRows(sheet, values, headerStart, lastNonEmpty, startRow, startCol, rawCols);
+
+        var headerEndRow = headerStart + headerCount - 1;
         var dataStartRow = headerEndRow + 1;
+        notes.Add(headerCount == 1
+            ? $"Dòng tiêu đề cột: hàng {startRow + headerStart}. Nếu sai, truyền headerRows hoặc một vùng chính xác."
+            : $"Dòng tiêu đề cột: hàng {startRow + headerStart}–{startRow + headerEndRow} (tiêu đề nhiều cấp). Nếu sai, truyền headerRows hoặc một vùng chính xác.");
+
+        // Notes under the table ("Lưu ý: …" in one cell of a wide table) are not data rows.
+        int lastDataRow = lastNonEmpty;
+        int width = TableWidth(values, headerStart, lastNonEmpty, rawCols);
+        while (lastDataRow > dataStartRow && width >= 3 && IsTitleLikeRow(values, lastDataRow, rawCols, width))
+        {
+            lastDataRow--;
+            while (lastDataRow > dataStartRow && NonEmptyCount(values, lastDataRow, rawCols) == 0) lastDataRow--;
+        }
+
+        if (lastDataRow < lastNonEmpty)
+        {
+            notes.Add($"Bỏ qua dòng ghi chú cuối bảng (hàng {startRow + lastDataRow + 1}–{startRow + lastNonEmpty}).");
+        }
+
+        lastNonEmpty = lastDataRow;
 
         // Build flattened header labels, propagating horizontal merged header values if needed.
         var displayHeaders = new string[rawCols];
@@ -1171,9 +1540,11 @@ public sealed partial class ExcelScriptToolkit
 
         for (var c = 0; c < rawCols; c++)
         {
+            ScriptKeepAlive.Pulse();
             var parts = new List<string>();
-            for (var hr = firstNonEmpty; hr <= headerEndRow; hr++)
+            for (var hr = headerStart; hr <= headerEndRow; hr++)
             {
+                ScriptKeepAlive.Pulse();
                 var cellText = FormatScalar(values[hr, c]);
                 if (string.IsNullOrWhiteSpace(cellText))
                 {
@@ -1210,10 +1581,12 @@ public sealed partial class ExcelScriptToolkit
 
         for (var r = dataStartRow; r <= lastNonEmpty; r++)
         {
+            ScriptKeepAlive.Pulse();
             var rowVals = new object?[rawCols];
             var hasAny = false;
             for (var c = 0; c < rawCols; c++)
             {
+                ScriptKeepAlive.Pulse();
                 var v = values[r, c];
                 if (!IsEmptyCell(v))
                 {
@@ -1237,13 +1610,136 @@ public sealed partial class ExcelScriptToolkit
         var columns = new List<NormalizedColumn>(rawCols);
         for (var c = 0; c < rawCols; c++)
         {
+            ScriptKeepAlive.Pulse();
             var sqlType = colHasValue[c] && colAllNumeric[c] ? "REAL" : "TEXT";
             columns.Add(new NormalizedColumn(sqlNames[c], ColName(startCol + c), displayHeaders[c], sqlType));
         }
 
         var firstDataExcelRow = rows.Count > 0 ? rows[0].ExcelRow : startRow + dataStartRow;
         var lastDataExcelRow = rows.Count > 0 ? rows[^1].ExcelRow : firstDataExcelRow;
-        return new NormalizedExcelTable(tableName, sheetName, address, firstDataExcelRow, lastDataExcelRow, columns, rows);
+        return new NormalizedExcelTable(tableName, sheetName, address, firstDataExcelRow, lastDataExcelRow, columns, rows)
+        {
+            Notes = notes
+        };
+    }
+
+    private static int NonEmptyCount(object?[,] values, int row, int cols)
+    {
+        var n = 0;
+        for (var c = 0; c < cols; c++)
+        {
+            ScriptKeepAlive.Pulse();
+            if (!IsEmptyCell(values[row, c])) n++;
+        }
+
+        return n;
+    }
+
+    private static int CountNonEmptyRows(object?[,] values, int from, int to, int cols)
+    {
+        var n = 0;
+        for (var r = from; r <= to; r++)
+        {
+            ScriptKeepAlive.Pulse();
+            if (NonEmptyCount(values, r, cols) > 0) n++;
+        }
+
+        return n;
+    }
+
+    /// <summary>The table's width: the most filled cells in any of the first 50 non-empty rows.</summary>
+    private static int TableWidth(object?[,] values, int from, int to, int cols)
+    {
+        var width = 0;
+        var seen = 0;
+        for (var r = from; r <= to && seen < 50; r++)
+        {
+            ScriptKeepAlive.Pulse();
+            var n = NonEmptyCount(values, r, cols);
+            if (n == 0) continue;
+            seen++;
+            width = Math.Max(width, n);
+        }
+
+        return width;
+    }
+
+    /// <summary>A title, subtitle or note line: text only, and far fewer filled cells than the table is wide.</summary>
+    private static bool IsTitleLikeRow(object?[,] values, int row, int cols, int width)
+    {
+        var n = NonEmptyCount(values, row, cols);
+        return n > 0 && width >= 2 && n < width && (n == 1 || n * 3 <= width) && IsLikelyHeaderRow(values, row, cols);
+    }
+
+    /// <summary>Skips leading title/subtitle rows (and the blank rows around them); at most 6 rows.</summary>
+    private static int SkipTitleRows(object?[,] values, int firstNonEmpty, int lastNonEmpty, int cols)
+    {
+        int width = TableWidth(values, firstNonEmpty, lastNonEmpty, cols);
+        int r = firstNonEmpty;
+        int skipped = 0;
+        while (r < lastNonEmpty && skipped < 6)
+        {
+            if (NonEmptyCount(values, r, cols) == 0)
+            {
+                r++;
+                continue;
+            }
+
+            if (!IsTitleLikeRow(values, r, cols, width))
+            {
+                break;
+            }
+
+            r++;
+            skipped++;
+        }
+
+        while (r < lastNonEmpty && NonEmptyCount(values, r, cols) == 0) r++;
+        return skipped == 0 ? firstNonEmpty : r;
+    }
+
+    /// <summary>
+    /// One header row, unless it groups columns with horizontally merged cells (e.g. "Quý 1" over "T1 | T2 | T3"):
+    /// then the text-only rows below it are header levels too (at most 3 rows in all). A text-only data row is never
+    /// taken for a header just because it has no numbers.
+    /// </summary>
+    private static int CountHeaderRows(dynamic sheet, object?[,] values, int headerStart, int lastNonEmpty, int startRow, int startCol, int cols)
+    {
+        var hasGroupedHeader = false;
+        for (var c = 0; c < cols && !hasGroupedHeader; c++)
+        {
+            ScriptKeepAlive.Pulse();
+            try
+            {
+                dynamic cell = sheet.Cells[startRow + headerStart, startCol + c];
+                hasGroupedHeader = (bool)cell.MergeCells && (int)cell.MergeArea.Columns.Count > 1;
+            }
+            catch
+            {
+                // Unreadable cell: treat as not merged.
+            }
+        }
+
+        if (!hasGroupedHeader)
+        {
+            return 1;
+        }
+
+        var count = 1;
+        for (var r = headerStart + 1; r <= Math.Min(lastNonEmpty, headerStart + 2); r++)
+        {
+            ScriptKeepAlive.Pulse();
+            if (IsLikelyHeaderRow(values, r, cols) && !IsLikelyDataRow(values, r, cols))
+            {
+                count++;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return Math.Min(count, Math.Max(1, lastNonEmpty - headerStart));
     }
 
     private static (int FirstNonEmpty, int LastNonEmpty) FindNonEmptyRowBounds(object?[,] values, int rawRows, int rawCols)
@@ -1252,9 +1748,11 @@ public sealed partial class ExcelScriptToolkit
         var lastNonEmpty = -1;
         for (var r = 0; r < rawRows; r++)
         {
+            ScriptKeepAlive.Pulse();
             var hasAny = false;
             for (var c = 0; c < rawCols; c++)
             {
+                ScriptKeepAlive.Pulse();
                 if (!IsEmptyCell(values[r, c]))
                 {
                     hasAny = true;
@@ -1287,6 +1785,7 @@ public sealed partial class ExcelScriptToolkit
         var maxProbe = Math.Min(3, lastNonEmpty - firstNonEmpty);
         for (var offset = 1; offset <= maxProbe; offset++)
         {
+            ScriptKeepAlive.Pulse();
             var rowIdx = firstNonEmpty + offset;
             if (IsLikelyHeaderRow(values, rowIdx, rawCols) && !IsLikelyDataRow(values, rowIdx, rawCols))
             {
@@ -1335,6 +1834,7 @@ public sealed partial class ExcelScriptToolkit
         var sanitized = SanitizeIdentifier(columnKey, columnKey);
         for (var i = 0; i < columns.Count; i++)
         {
+            ScriptKeepAlive.Pulse();
             var col = columns[i];
             if (string.Equals(col.SqlName, columnKey, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(col.SqlName, sanitized, StringComparison.OrdinalIgnoreCase)
@@ -1376,6 +1876,7 @@ public sealed partial class ExcelScriptToolkit
         sb.AppendLine($"{title}:");
         foreach (var item in items.Take(50))
         {
+            ScriptKeepAlive.Pulse();
             sb.AppendLine("  * " + item);
         }
 
@@ -1403,6 +1904,7 @@ public sealed partial class ExcelScriptToolkit
         var textCells = 0;
         for (var c = 0; c < cols; c++)
         {
+            ScriptKeepAlive.Pulse();
             var v = values[rowIdx, c];
             if (IsEmptyCell(v))
             {
@@ -1424,6 +1926,7 @@ public sealed partial class ExcelScriptToolkit
         var numeric = 0;
         for (var c = 0; c < cols; c++)
         {
+            ScriptKeepAlive.Pulse();
             if (IsNumericValue(values[rowIdx, c]))
             {
                 numeric++;
@@ -1489,6 +1992,97 @@ public sealed partial class ExcelScriptToolkit
         }
     }
 
+    /// <summary>
+    /// Copies any 2D array into a fresh object[,]. Excel reads a typed string[,] (a SAFEARRAY of BSTR) as literal
+    /// text — "=F5-E5" stays a string and "12.5" stays text — while an object[,] (SAFEARRAY of VARIANT) is parsed
+    /// like typed input: formulas become formulas and numeric text becomes numbers. (C# array covariance lets a
+    /// string[,] arrive typed as object?[,], so the runtime type has to be checked, not the declared one.)
+    /// </summary>
+    /// <summary>
+    /// Writes a rows×cols block that contains merged cells: halves of rows without a merged cell are written in one
+    /// call each, only single rows that hold one are written cell by cell (skipping the covered part of a merge).
+    /// One merged cell in 2000 rows: ~20 calls instead of 10 000. Returns the number of cells written.
+    /// </summary>
+    private static int WriteAroundMerges(object destObj, int rows, int cols, Func<int, int, object?> valueAt, Action<dynamic, object?> assign)
+    {
+        dynamic dest = destObj;
+        dynamic sheet = dest.Worksheet;
+        int top = (int)dest.Row;
+        int left = (int)dest.Column;
+        var written = 0;
+
+        void Part(int r0, int n)
+        {
+            ScriptKeepAlive.Pulse();
+            dynamic block = sheet.Cells[top + r0, left].Resize[n, cols];
+            if (!HasAnyMergedCell(block))
+            {
+                var values = new object?[n, cols];
+                for (var r = 0; r < n; r++)
+                {
+                    for (var c = 0; c < cols; c++) values[r, c] = valueAt(r0 + r, c);
+                }
+
+                assign(block, n == 1 && cols == 1 ? values[0, 0] : values);
+                written += n * cols;
+                return;
+            }
+
+            if (n > 1)
+            {
+                Part(r0, n / 2);
+                Part(r0 + n / 2, n - n / 2);
+                return;
+            }
+
+            for (var c = 0; c < cols; c++)
+            {
+                ScriptKeepAlive.Pulse();
+                dynamic cell = sheet.Cells[top + r0, left + c];
+                if (IsNonTopLeftMergedCell(cell))
+                {
+                    continue;
+                }
+
+                assign(cell, valueAt(r0, c));
+                written++;
+            }
+        }
+
+        Part(0, rows);
+        return written;
+    }
+
+    internal static object?[,] ToVariantArray(Array source)
+    {
+        if (source.Rank != 2)
+        {
+            throw new ArgumentException("Dữ liệu ghi vào Excel phải là mảng 2 chiều [hàng, cột].");
+        }
+
+        if (source.GetType() == typeof(object[,]) && source.GetLowerBound(0) == 0 && source.GetLowerBound(1) == 0)
+        {
+            return (object?[,])source;
+        }
+
+        int rows = source.GetLength(0);
+        int cols = source.GetLength(1);
+        int r0 = source.GetLowerBound(0);
+        int c0 = source.GetLowerBound(1);
+        var result = new object?[rows, cols];
+        for (var r = 0; r < rows; r++)
+        {
+            ScriptKeepAlive.Pulse();
+            for (var c = 0; c < cols; c++)
+            {
+                ScriptKeepAlive.Pulse();
+                result[r, c] = source.GetValue(r0 + r, c0 + c);
+            }
+        }
+
+        return result;
+    }
+
     private static void AssignFormulaPayload(dynamic target, object? payload, bool useFormula2)
     {
         if (useFormula2)
@@ -1507,34 +2101,237 @@ public sealed partial class ExcelScriptToolkit
         target.Formula = payload;
     }
 
-    private static object?[,] ReadRange2D(dynamic area, int rows, int cols, bool useFormula)
+    /// <summary>
+    /// Inspects non-cell structural metadata of a worksheet or workbook: sheet visibility/protection,
+    /// PivotTables, ListObjects, AutoFilter, Comments/ThreadedComments, Named Ranges, FormatConditions, Hyperlinks, Shapes/TextBoxes.
+    /// </summary>
+    public string InspectSheetMetadata(dynamic sheetOrWorkbook)
     {
-        var result = new object?[rows, cols];
-        dynamic targetArea = (int)area.Areas.Count > 1 ? area.Areas[1] : area;
-        dynamic sub = rows == 1 && cols == 1 ? targetArea.Cells[1, 1] : targetArea.Resize[rows, cols];
-        object? raw = useFormula ? (object?)sub.Formula : (object?)sub.Value2;
+        var sb = new StringBuilder();
+        object targetObj = (object)sheetOrWorkbook;
+        dynamic? wb = null;
+        dynamic? targetSheet = null;
 
-        if (raw is Array matrix && matrix.Rank == 2)
+        try
         {
-            int rLo = matrix.GetLowerBound(0);
-            int cLo = matrix.GetLowerBound(1);
-            int rCount = Math.Min(rows, matrix.GetLength(0));
-            int cCount = Math.Min(cols, matrix.GetLength(1));
-            for (var r = 0; r < rCount; r++)
+            dynamic probe = targetObj;
+            _ = probe.Worksheets;
+            wb = probe;
+        }
+        catch
+        {
+            try
             {
-                for (var c = 0; c < cCount; c++)
-                {
-                    result[r, c] = matrix.GetValue(rLo + r, cLo + c);
-                }
+                dynamic probe = targetObj;
+                targetSheet = probe.Worksheet;
+            }
+            catch
+            {
+                targetSheet = targetObj;
             }
         }
-        else
+
+        if (wb is null && targetSheet is not null)
         {
-            result[0, 0] = raw;
+            try { wb = targetSheet.Parent; } catch { }
         }
 
-        return result;
+        if (wb is not null)
+        {
+            try
+            {
+                int wsCount = (int)wb.Worksheets.Count;
+                sb.AppendLine($"Workbook có {wsCount} sheet:");
+                for (var s = 1; s <= Math.Min(40, wsCount); s++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    try
+                    {
+                        dynamic ws = wb.Worksheets[s];
+                        string sName = Convert.ToString((object?)ws.Name) ?? $"Sheet{s}";
+                        var flags = new List<string>();
+                        try
+                        {
+                            dynamic used = ws.UsedRange;
+                            flags.Add($"{(int)used.Rows.Count}x{(int)used.Columns.Count}");
+                        }
+                        catch { }
+
+                        try
+                        {
+                            int vis = (int)ws.Visible;
+                            if (vis == 0) flags.Add("ẨN");
+                            else if (vis == 2) flags.Add("ẨN SÂU");
+                        }
+                        catch { }
+
+                        try { if ((bool)ws.ProtectContents) flags.Add("KHÓA"); } catch { }
+                        try { int c = (int)ws.ChartObjects().Count; if (c > 0) flags.Add($"{c} chart"); } catch { }
+                        try { int p = (int)ws.PivotTables().Count; if (p > 0) flags.Add($"{p} pivot"); } catch { }
+                        try { int l = (int)ws.ListObjects.Count; if (l > 0) flags.Add($"{l} table"); } catch { }
+
+                        sb.AppendLine($"- {sName}{(flags.Count > 0 ? $" ({string.Join(", ", flags)})" : string.Empty)}");
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            try
+            {
+                int csCount = (int)wb.Charts.Count;
+                if (csCount > 0)
+                {
+                    var names = new List<string>();
+                    for (var i = 1; i <= Math.Min(15, csCount); i++)
+                    {
+                        ScriptKeepAlive.Pulse();
+                        try { names.Add(Convert.ToString((object?)wb.Charts[i].Name) ?? $"Chart{i}"); } catch { }
+                    }
+
+                    if (names.Count > 0) sb.AppendLine($"Chart Sheet độc lập ({csCount}): {string.Join(", ", names)}");
+                }
+            }
+            catch { }
+
+            if (targetSheet is null)
+            {
+                try { targetSheet = wb.ActiveSheet; } catch { }
+            }
+        }
+
+        if (targetSheet is not null)
+        {
+            string sName = Convert.ToString((object?)targetSheet.Name) ?? "Sheet1";
+            sb.AppendLine($"Chi tiết sheet {sName}:");
+
+            try
+            {
+                bool afMode = (bool)targetSheet.AutoFilterMode;
+                bool fMode = false;
+                try { fMode = (bool)targetSheet.FilterMode; } catch { }
+                if (afMode || fMode)
+                {
+                    string afAddr = string.Empty;
+                    try { afAddr = Convert.ToString((object?)targetSheet.AutoFilter.Range.Address[false, false]) ?? string.Empty; } catch { }
+                    sb.AppendLine($"- AutoFilter: {(string.IsNullOrEmpty(afAddr) ? "Bật" : afAddr)}, FilterMode={fMode}");
+                }
+            }
+            catch { }
+
+            try
+            {
+                int ptCount = (int)targetSheet.PivotTables().Count;
+                for (var p = 1; p <= Math.Min(10, ptCount); p++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    dynamic pt = targetSheet.PivotTables(p);
+                    string ptName = Convert.ToString((object?)pt.Name) ?? $"Pivot{p}";
+                    string ptAddr = string.Empty;
+                    try { ptAddr = Convert.ToString((object?)pt.TableRange2.Address[false, false]) ?? string.Empty; } catch { }
+                    sb.AppendLine($"- PivotTable: {ptName} ({ptAddr})");
+                }
+            }
+            catch { }
+
+            try
+            {
+                int loCount = (int)targetSheet.ListObjects.Count;
+                for (var i = 1; i <= Math.Min(12, loCount); i++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    dynamic lo = targetSheet.ListObjects.Item(i);
+                    string loName = Convert.ToString((object?)lo.Name) ?? $"Table{i}";
+                    string loAddr = string.Empty;
+                    try { loAddr = Convert.ToString((object?)lo.Range.Address[false, false]) ?? string.Empty; } catch { }
+                    sb.AppendLine($"- ListObject: {loName} ({loAddr})");
+                }
+            }
+            catch { }
+
+            try
+            {
+                int cCount = (int)targetSheet.Comments.Count;
+                for (var i = 1; i <= Math.Min(15, cCount); i++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    dynamic cm = targetSheet.Comments.Item(i);
+                    string addr = Convert.ToString((object?)cm.Parent.Address[false, false]) ?? "?";
+                    string text = (Convert.ToString((object?)cm.Text()) ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    sb.AppendLine($"- Note {addr}: {text}");
+                }
+            }
+            catch { }
+
+            try
+            {
+                int tcCount = (int)targetSheet.CommentsThreaded.Count;
+                for (var i = 1; i <= Math.Min(15, tcCount); i++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    dynamic tc = targetSheet.CommentsThreaded.Item(i);
+                    string addr = Convert.ToString((object?)tc.Parent.Address[false, false]) ?? "?";
+                    string text = (Convert.ToString((object?)tc.Text) ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    sb.AppendLine($"- ThreadedComment {addr}: {text}");
+                }
+            }
+            catch { }
+
+            try
+            {
+                int fcCount = (int)targetSheet.UsedRange.FormatConditions.Count;
+                if (fcCount > 0) sb.AppendLine($"- Conditional Formatting: {fcCount} quy tắc");
+            }
+            catch { }
+
+            try
+            {
+                int hlCount = (int)targetSheet.Hyperlinks.Count;
+                if (hlCount > 0) sb.AppendLine($"- Hyperlinks: {hlCount} liên kết");
+            }
+            catch { }
+
+            try
+            {
+                int shpCount = (int)targetSheet.Shapes.Count;
+                if (shpCount > 0) sb.AppendLine($"- Shapes/Drawings: {shpCount} đối tượng");
+            }
+            catch { }
+        }
+
+        if (wb is not null)
+        {
+            try
+            {
+                int nmCount = (int)wb.Names.Count;
+                var names = new List<string>();
+                for (var i = 1; i <= nmCount && names.Count < 20; i++)
+                {
+                    ScriptKeepAlive.Pulse();
+                    dynamic nm = wb.Names.Item(i);
+                    string nName = Convert.ToString((object?)nm.Name) ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(nName) &&
+                        !nName.StartsWith("_OfficeAiPin_", StringComparison.OrdinalIgnoreCase) &&
+                        !nName.StartsWith("_OfficeAiHL_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        names.Add($"{nName}={Convert.ToString((object?)nm.RefersTo)}");
+                    }
+                }
+
+                if (names.Count > 0)
+                {
+                    sb.AppendLine($"Named Ranges: {string.Join("; ", names)}");
+                }
+            }
+            catch { }
+        }
+
+        return sb.ToString().Trim();
     }
+
+    /// <summary>A cell whose VALUE is text starting with '=' (e.g. "=F5-E5"): Excel did not parse it as a formula.</summary>
+    private static bool IsFormulaStoredAsText(object? value) =>
+        value is string s && s.Length > 1 && s[0] == '=' && (char.IsLetter(s[1]) || s[1] is '(' or '-' or '+' or '$' || char.IsDigit(s[1]));
 
     private static bool IsEmptyCell(object? val)
     {
@@ -1556,7 +2353,7 @@ public sealed partial class ExcelScriptToolkit
         return val is double or float or int or long or decimal or short;
     }
 
-    private static string FormatScalar(object? val)
+    internal static string FormatScalar(object? val)
     {
         if (val is null || val is DBNull)
         {
@@ -1569,9 +2366,25 @@ public sealed partial class ExcelScriptToolkit
             return errorCode;
         }
 
-        var text = val is double d
-            ? d.ToString("G15", CultureInfo.InvariantCulture)
-            : Convert.ToString(val, CultureInfo.InvariantCulture) ?? string.Empty;
+        string text;
+        if (val is DateTime dt)
+        {
+            text = dt.TimeOfDay == TimeSpan.Zero
+                ? dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                : dt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+        else if (val is decimal m)
+        {
+            text = m.ToString("G29", CultureInfo.InvariantCulture);
+        }
+        else if (val is double d)
+        {
+            text = d.ToString("G15", CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            text = Convert.ToString(val, CultureInfo.InvariantCulture) ?? string.Empty;
+        }
 
         return text.Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ").Trim();
     }
@@ -1589,6 +2402,7 @@ public sealed partial class ExcelScriptToolkit
 
         foreach (var ch in normalized)
         {
+            ScriptKeepAlive.Pulse();
             var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
             if (cat == UnicodeCategory.NonSpacingMark)
             {
@@ -1724,7 +2538,11 @@ public sealed partial class ExcelScriptToolkit
         int FirstDataExcelRow,
         int LastDataExcelRow,
         IReadOnlyList<NormalizedColumn> Columns,
-        IReadOnlyList<NormalizedExcelRow> Rows);
+        IReadOnlyList<NormalizedExcelRow> Rows)
+    {
+        /// <summary>How the table was read (header row used, skipped title/note rows, truncation) — shown to the agent.</summary>
+        public IReadOnlyList<string> Notes { get; init; } = [];
+    }
 
     private static class NativeSqlite
     {
