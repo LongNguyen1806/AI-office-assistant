@@ -3,3 +3,10 @@ obj/
 .vs/
 artifacts/
 *.user
+node_modules/
+
+# Local documents and real data (not published)
+DOC/
+
+# Tool workspace files
+.kumicraft/
