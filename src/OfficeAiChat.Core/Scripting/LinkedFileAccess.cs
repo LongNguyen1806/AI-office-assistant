@@ -3,10 +3,10 @@ using System.Text;
 namespace OfficeAiChat.Core.Scripting;
 
 /// <summary>
-/// Read-only access to the chat's linked folder (or linked file) for Office scripts, so data files can be imported
-/// into the document in one script without System.IO. Paths outside the linked folder are refused.
+/// Read-only access to the chat's linked folders/files for Office scripts, so data files can be imported into the
+/// document in one script without System.IO. Anything outside the linked items is refused (see <see cref="PathPolicy"/>).
 /// </summary>
-public static class LinkedFileAccess
+internal static class LinkedFileAccess
 {
     public const long MaxFileBytes = 20L * 1024 * 1024;
     private const int MaxListedFiles = 500;
@@ -34,18 +34,12 @@ public static class LinkedFileAccess
 
     public static string[] List(string? linkedPath)
     {
-        var root = RootOf(linkedPath);
-        if (File.Exists(linkedPath))
+        if (LinkedPaths.Existing(linkedPath).Count == 0)
         {
-            return [Path.GetFileName(linkedPath)];
+            throw new InvalidOperationException("Khung chat chưa liên kết thư mục hoặc file nào.");
         }
 
-        return Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
-            .Select(f => Path.GetRelativePath(root, f))
-            .Where(f => !Path.GetFileName(f).StartsWith("~$", StringComparison.Ordinal))
-            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-            .Take(MaxListedFiles)
-            .ToArray();
+        return FileTrash.ListLinked(linkedPath, MaxListedFiles, skipTrash: false);
     }
 
     public static string ResolveInside(string? linkedPath, string fileName)
@@ -55,41 +49,17 @@ public static class LinkedFileAccess
             throw new ArgumentException("Thiếu tên file.");
         }
 
-        var root = Path.GetFullPath(RootOf(linkedPath)).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        var full = Path.GetFullPath(Path.IsPathRooted(fileName) ? fileName : Path.Combine(root, fileName));
-        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+        if (LinkedPaths.Existing(linkedPath).Count == 0)
         {
-            throw new UnauthorizedAccessException("Chỉ được đọc file nằm trong thư mục liên kết của khung chat.");
+            throw new InvalidOperationException("Khung chat chưa liên kết thư mục hoặc file nào.");
         }
 
-        if (File.Exists(linkedPath) && !string.Equals(full, Path.GetFullPath(linkedPath), StringComparison.OrdinalIgnoreCase))
-        {
-            throw new UnauthorizedAccessException("Khung chat chỉ liên kết một file; chỉ được đọc file đó.");
-        }
-
+        var full = PathPolicy.Resolve(fileName, linkedPath, forWrite: false);
         if (!File.Exists(full))
         {
             throw new FileNotFoundException($"Không có file '{fileName}' trong thư mục liên kết.");
         }
 
         return full;
-    }
-
-    private static string RootOf(string? linkedPath)
-    {
-        if (!string.IsNullOrWhiteSpace(linkedPath))
-        {
-            if (Directory.Exists(linkedPath))
-            {
-                return linkedPath;
-            }
-
-            if (File.Exists(linkedPath) && Path.GetDirectoryName(linkedPath) is { Length: > 0 } dir)
-            {
-                return dir;
-            }
-        }
-
-        throw new InvalidOperationException("Khung chat chưa liên kết thư mục hoặc file nào.");
     }
 }

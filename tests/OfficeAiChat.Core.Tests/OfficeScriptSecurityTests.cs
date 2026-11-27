@@ -37,7 +37,6 @@ public sealed class OfficeScriptSecurityTests : IDisposable
     [InlineData("app.Quit();")]
     [InlineData("doc.Close(0);")]
     [InlineData("var d = doc; d.Close();")]
-    [InlineData("doc.SaveCopyAs(\"copy.xlsx\");")]
     [InlineData("app.ExecuteExcel4Macro(\"EXEC(\\\"calc.exe\\\")\");")]
     [InlineData("doc.InlineShapes.AddOLEObject(\"Excel.Sheet\", \"a.xlsx\", false, false);")]
     [InlineData("shape.OLEFormat.DoVerb(-1);")]

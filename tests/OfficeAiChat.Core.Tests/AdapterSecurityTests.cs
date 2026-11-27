@@ -55,7 +55,7 @@ public sealed class AdapterSecurityTests
             "var f = \"=WEB\" + \"SERVICE(1)\"; targetRange.Formula = f;");
         Assert.True(script is not null, error);
 
-        Assert.Throws<InvalidOperationException>(() =>
+        Assert.ThrowsAny<InvalidOperationException>(() =>
             OfficeScriptRunner.ExecuteCompiled(script!, NewGlobals(range), TimeSpan.FromSeconds(5)));
         Assert.False(range.ContainsKey("Formula"));
     }
@@ -77,7 +77,7 @@ public sealed class AdapterSecurityTests
     {
         var toolkit = new ExcelScriptToolkit(new ExpandoObject());
 
-        var ex = Assert.Throws<InvalidOperationException>(() =>
+        var ex = Assert.ThrowsAny<InvalidOperationException>(() =>
             toolkit.WriteValues(new ExpandoObject(), new object?[,] { { "ok", "=WEBSERVICE(\"http://x\")" } }));
         Assert.Contains("WEBSERVICE", ex.Message);
     }

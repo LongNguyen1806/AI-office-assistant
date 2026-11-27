@@ -100,16 +100,18 @@ public static partial class OfficeScriptSecurityValidator
     /// </summary>
     private static readonly HashSet<string> ForbiddenMethodNames = new(StringComparer.Ordinal)
     {
-        // Close / save / export to disk
-        "Quit", "Close", "Save", "SaveAs", "SaveAs2", "SaveCopyAs", "SaveAsFixedFormat",
-        "ExportAsFixedFormat", "ExportAsFixedFormat2", "ExportAsFixedFormat3", "Export", "ExportXml",
+        // Close / save in place / print. Saving a COPY, exporting, opening and inserting files are allowed but
+        // their path is checked at run time by ScriptExecutionGuard.Arg + PathPolicy (linked folder only).
+        "Quit", "Close", "Save", "SaveAsFixedFormat", "ExportXml",
         "Publish", "PrintOut", "PrintOutEx", "PrintToFile",
-        // Launch / open / navigate external files and URLs
-        "FollowHyperlink", "Follow", "Navigate", "Open", "OpenText", "OpenXML", "OpenDatabase",
-        "OpenNoRepairDialog", "OpenLinks", "InsertFile", "Shell",
-        // External content that is fetched from a path/URL
-        "AddPicture", "AddPicture2", "AddMediaObject", "AddMediaObject2", "AddMediaObjectFromEmbedTag",
-        "AddOLEObject", "AddOLEControl", "DoVerb",
+        // Launch / navigate external files and URLs
+        "FollowHyperlink", "Follow", "Navigate", "OpenDatabase", "OpenNoRepairDialog", "OpenLinks", "Shell",
+        "ActivateMicrosoftApp",
+        // External content embedded or refreshed from outside the document
+        "AddMediaObjectFromEmbedTag", "AddOLEObject", "AddOLEControl", "DoVerb",
+        "ChangeLink", "UpdateLink", "UpdateLinks", "XmlImportXml",
+        // Keystrokes into whatever window has focus; DDE talks to other programs
+        "SendKeys", "DDEInitiate", "DDEExecute", "DDEPoke", "DDERequest", "DDETerminate", "DDETerminateAll",
         // Mail / review
         "SendMail", "SendForReview", "SendFaxOverInternet",
         // Macros, scheduled or evaluated code
@@ -143,7 +145,11 @@ public static partial class OfficeScriptSecurityValidator
         "Refresh", "RefreshAll", "Undo", "Redo", "TextToColumns", "Consolidate", "Subtotal",
         "RemoveSubtotal", "ShowAllData", "Calculate", "CalculateFull", "Duplicate",
         "Reset", "ConvertToText", "ConvertToTable", "Split", "Join", "Update", "Accept", "Reject",
-        "AcceptAllRevisions", "RejectAllRevisions", "TypeText", "TypeParagraph", "TypeBackspace"
+        "AcceptAllRevisions", "RejectAllRevisions", "TypeText", "TypeParagraph", "TypeBackspace",
+        // File-taking methods change the document or write files: never in a read-only query.
+        "SaveAs", "SaveAs2", "SaveCopyAs", "SaveCopyAs2", "ExportAsFixedFormat", "ExportAsFixedFormat2",
+        "ExportAsFixedFormat3", "Export", "Open", "OpenText", "OpenXML", "Merge", "Compare", "XmlImport",
+        "UserPicture", "UserTextured", "ImportFragment"
     };
 
     /// <summary>Method-name prefixes that mutate a document (Add*, Insert*, Delete*, Set*...).</summary>
@@ -156,26 +162,6 @@ public static partial class OfficeScriptSecurityValidator
     {
         "Address", "AddressLocal"
     };
-
-    /// <summary>
-    /// Formula functions / field codes that reach outside the document (network, DLL calls, DDE, remote files).
-    /// </summary>
-    [GeneratedRegex(@"\b(WEBSERVICE|FILTERXML|RTD)\s*\(|\b(REGISTER(\.ID)?|EXEC)\(|\b(INCLUDETEXT|INCLUDEPICTURE|DDEAUTO)\b|\bDDE\s+""", RegexOptions.IgnoreCase)]
-    private static partial Regex DangerousFunctionRegex();
-
-    /// <summary>Functions that are only dangerous inside a formula (text starting with = + @).</summary>
-    [GeneratedRegex(@"^\s*[=+@][\s\S]*\b(CALL|IMAGE|REGISTER|EXEC)\s*\(", RegexOptions.IgnoreCase)]
-    private static partial Regex DangerousFormulaOnlyRegex();
-
-    /// <summary>DDE command link such as =cmd|' /C calc'!A0.</summary>
-    [GeneratedRegex(@"^\s*[=+@]\s*'?[A-Za-z0-9_.]+'?\s*\|", RegexOptions.Multiline)]
-    private static partial Regex DdeLinkRegex();
-
-    // External-data connections stored in the document (QueryTables/ListObjects/Connections/Power Query): like
-    // WEBSERVICE they fetch data from outside and refresh when the file is opened. A local "TEXT;C:\..." import
-    // (e.g. loading a CSV/.acf file the user linked) stays allowed; remote or UNC text sources do not.
-    [GeneratedRegex(@"^\s*(URL|OLEDB|ODBC|FINDER)\s*;|^\s*TEXT\s*;\s*(\\\\|[a-z][a-z0-9+.\-]*://)|\bWeb\.(Contents|Page|BrowserContents)\s*\(", RegexOptions.IgnoreCase | RegexOptions.Multiline)]
-    private static partial Regex ExternalConnectionRegex();
 
     public static ScriptValidationResult Validate(string? scriptCode)
     {
@@ -228,11 +214,9 @@ public static partial class OfficeScriptSecurityValidator
                 return new ScriptValidationResult(false, $"Định danh bắt đầu bằng '{ReservedIdentifierPrefix}' được dành riêng cho hệ thống.");
             }
 
-            if (IsStringTextToken(token) && ContainsDangerousFormula(token.ValueText))
-            {
-                return new ScriptValidationResult(false,
-                    "Công thức/field truy cập bên ngoài tài liệu (WEBSERVICE, IMAGE, RTD, CALL, DDE, INCLUDETEXT...) bị cấm.");
-            }
+            // String literals are not scanned for formula/field words: a script may legitimately write a code sample or a
+            // document that names WEBSERVICE/INCLUDETEXT as text. Whether a value is active depends on where it is written,
+            // which only the runtime guard knows (ScriptExecutionGuard → ActiveContentGate).
         }
 
         return new ScriptValidationResult(true);
@@ -242,14 +226,8 @@ public static partial class OfficeScriptSecurityValidator
     /// True when text (a cell value, formula or field code) would make Office reach outside the document:
     /// network functions, DLL calls, DDE command links or remote includes.
     /// </summary>
-    public static bool ContainsDangerousFormula(string? text)
-    {
-        return !string.IsNullOrEmpty(text) &&
-               (DangerousFunctionRegex().IsMatch(text) ||
-                DangerousFormulaOnlyRegex().IsMatch(text) ||
-                DdeLinkRegex().IsMatch(text) ||
-                ExternalConnectionRegex().IsMatch(text));
-    }
+    public static bool ContainsDangerousFormula(string? text) =>
+        ActiveContentPolicy.Classify(text, ActiveContentContext.Cell) is not null;
 
     /// <summary>
     /// Semantic check for read-only &lt;office_query&gt; scripts: rejects any assignment to a COM (dynamic)
@@ -267,6 +245,23 @@ public static partial class OfficeScriptSecurityValidator
             {
                 switch (node)
                 {
+                    // Word's Find object holds search options, not document content: rng.Find.Text = "x",
+                    // f.ClearFormatting() only prepare a search, so a read-only query may use them.
+                    case AssignmentExpressionSyntax { Left: MemberAccessExpressionSyntax findOption }
+                        when IsFindOption(model, findOption):
+                        break;
+
+                    case InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax findCall }
+                        when findCall.Name.Identifier.ValueText is "ClearFormatting" or "ClearAllFuzzyOptions" &&
+                             IsFindObject(model, findCall.Expression):
+                        break;
+
+                    // Find.Execute(text, ..., ReplaceWith, Replace) — the 10th/11th arguments turn a search into a replace.
+                    case InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Execute" } exec } findExecute
+                        when findExecute.ArgumentList.Arguments.Count > 9 && IsDynamic(model, exec.Expression):
+                        return new ScriptValidationResult(false,
+                            "<office_query> chỉ được tìm, không được thay thế (Find.Execute có ReplaceWith/Replace). Hãy dùng <office_script> để sửa tài liệu.");
+
                     case AssignmentExpressionSyntax assignment when IsDynamicMemberTarget(model, assignment.Left):
                         return new ScriptValidationResult(false,
                             $"<office_query> chỉ được đọc dữ liệu, không được gán '{Shorten(assignment.Left.ToString())}'. Hãy dùng <office_script> để sửa tài liệu.");
@@ -291,6 +286,165 @@ public static partial class OfficeScriptSecurityValidator
         }
 
         return new ScriptValidationResult(true);
+    }
+
+    /// <summary>
+    /// Semantic allowlist for every script (query and edit): each type and member the compiler resolved must be in
+    /// <see cref="ScriptAllowlist"/>, .NET objects may not be turned into <c>dynamic</c> (late binding would skip this
+    /// check), <c>typeof</c> is refused and static state of .NET types cannot be assigned.
+    /// The name-based checks in <see cref="Validate"/> stay as a first, fast layer.
+    /// </summary>
+    public static ScriptValidationResult ValidateSemantic(Compilation compilation)
+    {
+        ArgumentNullException.ThrowIfNull(compilation);
+        var tree = compilation.SyntaxTrees.Last();
+        var model = compilation.GetSemanticModel(tree);
+
+        foreach (var node in tree.GetRoot().DescendantNodes())
+        {
+            var violation = CheckSemanticNode(model, node);
+            if (violation is not null)
+            {
+                return new ScriptValidationResult(false, violation);
+            }
+        }
+
+        return new ScriptValidationResult(true);
+    }
+
+    private const string DynamicHint =
+        " Chỉ đối tượng COM của Office (app, doc, selection, targetRange và giá trị chúng trả về) mới dùng kiểu dynamic; giá trị .NET hãy giữ kiểu cụ thể (string, double, object[,]...).";
+
+    private static string? CheckSemanticNode(SemanticModel model, SyntaxNode node)
+    {
+        switch (node)
+        {
+            case TypeOfExpressionSyntax:
+                return "typeof(...) bị cấm trong Office script (không cần dùng kiểu Type để thao tác Office).";
+
+            case CastExpressionSyntax cast when IsDynamicType(model, cast.Type) &&
+                                                !ScriptAllowlist.IsSafeForDynamic(model.GetTypeInfo(cast.Expression).Type):
+                return $"Không được ép '{Shorten(cast.Expression.ToString())}' sang dynamic.{DynamicHint}";
+
+            case BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.AsExpression) &&
+                                                    binary.Right is TypeSyntax asType && IsDynamicType(model, asType) &&
+                                                    !ScriptAllowlist.IsSafeForDynamic(model.GetTypeInfo(binary.Left).Type):
+                return $"Không được ép '{Shorten(binary.Left.ToString())}' sang dynamic.{DynamicHint}";
+
+            case ForEachStatementSyntax forEach when IsDynamicType(model, forEach.Type):
+                var collectionType = model.GetTypeInfo(forEach.Expression).Type;
+                if (collectionType is not IDynamicTypeSymbol &&
+                    !ScriptAllowlist.IsSafeForDynamic(model.GetForEachStatementInfo(forEach).ElementType))
+                {
+                    return $"Không được duyệt '{Shorten(forEach.Expression.ToString())}' bằng biến dynamic.{DynamicHint}";
+                }
+
+                break;
+
+            case AssignmentExpressionSyntax assignment when model.GetSymbolInfo(assignment.Left).Symbol is { IsStatic: true } target &&
+                                                            target is IPropertySymbol or IFieldSymbol &&
+                                                            target.Locations.Any(l => l.IsInMetadata):
+                return $"Không được gán giá trị cho '{target.ContainingType?.Name}.{target.Name}' (trạng thái dùng chung của Office).";
+        }
+
+        // Identifiers are TypeSyntax in Roslyn too, so only skip nodes that sit where a type is expected.
+        if (node is ExpressionSyntax expression && !(node is TypeSyntax typeNode && SyntaxFacts.IsInTypeOnlyContext(typeNode)))
+        {
+            var info = model.GetTypeInfo(expression);
+            if (info.ConvertedType is IDynamicTypeSymbol && info.Type is not null and not IDynamicTypeSymbol &&
+                !ScriptAllowlist.IsSafeForDynamic(info.Type))
+            {
+                return $"Không được chuyển '{Shorten(expression.ToString())}' ({info.Type.ToDisplayString()}) sang dynamic.{DynamicHint}";
+            }
+        }
+
+        if (node is not (SimpleNameSyntax or PredefinedTypeSyntax or ObjectCreationExpressionSyntax or
+            ImplicitObjectCreationExpressionSyntax or ElementAccessExpressionSyntax))
+        {
+            return null;
+        }
+
+        var symbol = model.GetSymbolInfo(node).Symbol;
+        switch (symbol)
+        {
+            case null or INamespaceSymbol or ILocalSymbol or IParameterSymbol or IRangeVariableSymbol or ILabelSymbol or
+                IDiscardSymbol or ITypeParameterSymbol or IAliasSymbol:
+                return null;
+
+            case ITypeSymbol type when !ScriptAllowlist.IsAllowedType(type) && !IsTypeMissingReceiver(model, node):
+                return $"Kiểu '{type.ToDisplayString()}' không được phép trong Office script.";
+
+            case IMethodSymbol { MethodKind: MethodKind.Constructor } ctor when !ScriptAllowlist.IsAllowedType(ctor.ContainingType):
+                return $"Kiểu '{ctor.ContainingType.ToDisplayString()}' không được phép trong Office script.";
+
+            case IMethodSymbol method:
+                var reduced = method.ReducedFrom ?? method;
+                return ScriptAllowlist.IsAllowedMember(reduced) && method.TypeArguments.All(ScriptAllowlist.IsAllowedType)
+                    ? null
+                    : $"'{reduced.ContainingType?.Name}.{reduced.Name}' không được phép trong Office script.";
+
+            case IPropertySymbol or IFieldSymbol or IEventSymbol when !ScriptAllowlist.IsAllowedMember(symbol):
+                return $"'{symbol.ContainingType?.Name}.{symbol.Name}' không được phép trong Office script.";
+        }
+
+        return null;
+    }
+
+    /// <summary>The <c>Type</c> in <c>Type.Missing</c> (or System.Type.Missing).</summary>
+    private static bool IsTypeMissingReceiver(SemanticModel model, SyntaxNode node)
+    {
+        // `System.Type.Missing`: the Type identifier is the Name of the inner `System.Type` member access.
+        var current = node.Parent is MemberAccessExpressionSyntax qualified && ReferenceEquals(qualified.Name, node)
+            ? qualified
+            : node;
+
+        return current.Parent is MemberAccessExpressionSyntax access && ReferenceEquals(access.Expression, current) &&
+               model.GetSymbolInfo(access).Symbol is { } member && ScriptAllowlist.IsComMissingPlaceholder(member);
+    }
+
+    private static bool IsDynamicType(SemanticModel model, TypeSyntax type) =>
+        model.GetTypeInfo(type).Type is IDynamicTypeSymbol;
+
+    /// <summary>A search option of a Find object (not its Replacement: replacing is editing).</summary>
+    private static bool IsFindOption(SemanticModel model, MemberAccessExpressionSyntax target) =>
+        target.Name.Identifier.ValueText != "Replacement" &&
+        target.Expression is not MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Replacement" } &&
+        IsFindObject(model, target.Expression);
+
+    /// <summary>
+    /// <c>x.Find</c> / <c>x.Find.Replacement</c>, or a local initialised with one (<c>dynamic f = rng.Find;</c>) and
+    /// never assigned another value.
+    /// </summary>
+    private static bool IsFindObject(SemanticModel model, ExpressionSyntax expression)
+    {
+        if (!IsDynamic(model, expression))
+        {
+            return false;
+        }
+
+        switch (expression)
+        {
+            case MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Find" }:
+                return true;
+            case MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Replacement" } replacement:
+                return replacement.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Find" };
+            // A top-level script variable is a field of the submission class, a variable inside a block a local.
+            case IdentifierNameSyntax id when model.GetSymbolInfo(id).Symbol is (ILocalSymbol or IFieldSymbol) and var local:
+                var declarations = local.DeclaringSyntaxReferences;
+                if (declarations.Length != 1 ||
+                    declarations[0].GetSyntax() is not VariableDeclaratorSyntax { Initializer.Value: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Find" } })
+                {
+                    return false;
+                }
+
+                // Reassigned later (f = doc.Range()) → no longer known to be a Find object.
+                var root = id.SyntaxTree.GetRoot();
+                return !root.DescendantNodes().OfType<AssignmentExpressionSyntax>().Any(a =>
+                    a.Left is IdentifierNameSyntax left && left.Identifier.ValueText == id.Identifier.ValueText &&
+                    SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(left).Symbol, local));
+            default:
+                return false;
+        }
     }
 
     public static bool IsMutatingMethodName(string name)
@@ -333,15 +487,6 @@ public static partial class OfficeScriptSecurityValidator
     }
 
     private static string Shorten(string text) => text.Length > 60 ? text[..60] + "..." : text;
-
-    private static bool IsStringTextToken(SyntaxToken token)
-    {
-        return token.IsKind(SyntaxKind.StringLiteralToken) ||
-               token.IsKind(SyntaxKind.InterpolatedStringTextToken) ||
-               token.IsKind(SyntaxKind.SingleLineRawStringLiteralToken) ||
-               token.IsKind(SyntaxKind.MultiLineRawStringLiteralToken) ||
-               token.IsKind(SyntaxKind.Utf8StringLiteralToken);
-    }
 
     private static string? CheckNode(SyntaxNode node)
     {
