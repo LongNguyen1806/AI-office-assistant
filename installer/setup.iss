@@ -1,4 +1,5 @@
-; Office AI Assistant - Per-User Inno Setup 6 Installer Script (no Admin required)
+﻿; Office AI Assistant - Per-User Inno Setup 6 Installer Script (no Admin required for the add-in itself;
+; a missing .NET 10 Desktop Runtime is installed over the network with one UAC prompt, a missing agy per-user)
 
 #define MyAppName "Office AI Assistant"
 #define MyAppVersion "1.0.0"
@@ -33,6 +34,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "..\artifacts\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Optional Python runtime for the sandbox (office_run_python), prepared by installer\fetch-python.ps1
+Source: "..\artifacts\python\*"; DestDir: "{app}\python"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Registry]
 ; Remove registrations left by older builds that used placeholder CLSIDs
@@ -71,6 +74,13 @@ Root: HKCU; Subkey: "Software\Microsoft\Office\PowerPoint\Addins\OfficeAiChat.Co
 Root: HKCU; Subkey: "Software\Microsoft\Office\PowerPoint\Addins\OfficeAiChat.Connect"; ValueType: dword; ValueName: "LoadBehavior"; ValueData: 3; Flags: uninsdeletekey
 
 [Code]
+const
+  // Prerequisites installed over the network when missing (both official sources).
+  DotNetWingetId = 'Microsoft.DotNet.DesktopRuntime.10';
+  DotNetDownloadUrl = 'https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe';
+  DotNetDownloadName = 'windowsdesktop-runtime-10-win-x64.exe';
+  AgyInstallCommand = 'irm https://antigravity.google/cli/install.ps1 | iex';
+
 function IsWebView2Installed(): Boolean;
 var
   Version: String;
@@ -118,25 +128,195 @@ begin
   end;
 end;
 
+{ First folder of PATH holding FileName, or '' }
+function FindOnPath(const FileName: String): String;
+var
+  Rest, Dir: String;
+  P: Integer;
+begin
+  Result := '';
+  Rest := GetEnv('PATH');
+  while Rest <> '' do
+  begin
+    P := Pos(';', Rest);
+    if P > 0 then
+    begin
+      Dir := Copy(Rest, 1, P - 1);
+      Delete(Rest, 1, P);
+    end
+    else
+    begin
+      Dir := Rest;
+      Rest := '';
+    end;
+
+    Dir := Trim(RemoveQuotes(Dir));
+    if (Dir <> '') and FileExists(AddBackslash(Dir) + FileName) then
+    begin
+      Result := AddBackslash(Dir) + FileName;
+      Exit;
+    end;
+  end;
+end;
+
+{ Same places the add-in looks: the official install folder, then PATH }
+function IsAgyInstalled(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{localappdata}\agy\bin\agy.exe')) or (FindOnPath('agy.exe') <> '');
+end;
+
+function PowerShellExe(): String;
+begin
+  Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+procedure SetStatus(const Text: String);
+begin
+  WizardForm.StatusLabel.Caption := Text;
+  WizardForm.FilenameLabel.Caption := '';
+end;
+
+{ winget installs the official package (download + SHA-256 check); the runtime's own installer asks for UAC once }
+function InstallDotNetWithWinget(): Boolean;
+var
+  Winget: String;
+  Code: Integer;
+begin
+  Result := False;
+  Winget := ExpandConstant('{localappdata}\Microsoft\WindowsApps\winget.exe');
+  if not FileExists(Winget) then
+    Winget := FindOnPath('winget.exe');
+  if Winget = '' then
+  begin
+    Log('winget not found');
+    Exit;
+  end;
+
+  if Exec(Winget, 'install --id ' + DotNetWingetId + ' --exact --architecture x64 --silent ' +
+          '--accept-package-agreements --accept-source-agreements --disable-interactivity',
+          '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log(Format('winget exit code %d', [Code]))
+  else
+    Log('winget could not be started');
+  Result := IsDotNet10DesktopInstalled();
+end;
+
+function OnDotNetDownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
+begin
+  if ProgressMax > 0 then
+    WizardForm.FilenameLabel.Caption := Format('Đã tải %d / %d MB', [Integer(Progress div 1048576), Integer(ProgressMax div 1048576)]);
+  Result := True;
+end;
+
+{ Fallback without winget: Microsoft's official installer, run only when Microsoft's signature on it is valid }
+function InstallDotNetFromDownload(): Boolean;
+var
+  FilePath: String;
+  Code: Integer;
+begin
+  Result := False;
+  try
+    DownloadTemporaryFile(DotNetDownloadUrl, DotNetDownloadName, '', @OnDotNetDownloadProgress);
+  except
+    Log('.NET download failed: ' + GetExceptionMessage);
+    Exit;
+  end;
+
+  FilePath := ExpandConstant('{tmp}\' + DotNetDownloadName);
+  if not Exec(PowerShellExe(),
+              '-NoProfile -ExecutionPolicy Bypass -Command "$s = Get-AuthenticodeSignature -LiteralPath ''' + FilePath + '''; ' +
+              'if ($s.Status -eq ''Valid'' -and $s.SignerCertificate.Subject -like ''*O=Microsoft Corporation*'') { exit 0 } else { exit 1 }"',
+              '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+  begin
+    Log('.NET installer signature check failed');
+    Exit;
+  end;
+
+  WizardForm.FilenameLabel.Caption := '';
+  if ShellExec('runas', FilePath, '/install /quiet /norestart', '', SW_SHOW, ewWaitUntilTerminated, Code) then
+    Log(Format('.NET installer exit code %d', [Code]))
+  else
+    Log('.NET installer was not started (UAC declined?)');
+  Result := IsDotNet10DesktopInstalled();
+end;
+
+procedure EnsureDotNet();
+begin
+  if IsDotNet10DesktopInstalled() then
+    Exit;
+
+  SetStatus('Đang cài Microsoft .NET 10 Desktop Runtime (x64) qua mạng — Windows sẽ hỏi quyền quản trị (UAC), hãy bấm Yes...');
+  if InstallDotNetWithWinget() then
+    Exit;
+
+  SetStatus('Đang tải Microsoft .NET 10 Desktop Runtime (x64) từ Microsoft...');
+  if InstallDotNetFromDownload() then
+    Exit;
+
+  SuppressibleMsgBox(
+    'Chưa cài được Microsoft .NET 10 Desktop Runtime (x64) — thiếu nó thì Office không nạp được add-in.' + #13#10#13#10 +
+    'Kiểm tra kết nối mạng rồi chạy lại file cài này, hoặc tự cài bằng lệnh PowerShell:' + #13#10 +
+    '  winget install --id ' + DotNetWingetId + ' --exact --architecture x64' + #13#10 +
+    'hoặc tải tại: https://dotnet.microsoft.com/download/dotnet/10.0 (mục .NET Desktop Runtime, x64).',
+    mbError, MB_OK, IDOK);
+end;
+
+procedure EnsureAgy();
+var
+  Code: Integer;
+begin
+  if IsAgyInstalled() then
+    Exit;
+
+  // Per-user install (no admin) into %LOCALAPPDATA%\agy\bin, exactly as the add-in's own "Cài agy" button does.
+  SetStatus('Đang cài Antigravity CLI (agy) qua mạng...');
+  if Exec(PowerShellExe(), '-NoProfile -ExecutionPolicy Bypass -Command "' + AgyInstallCommand + '"',
+          '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, Code) then
+    Log(Format('agy install exit code %d', [Code]))
+  else
+    Log('agy installer could not be started');
+
+  if not IsAgyInstalled() then
+    SuppressibleMsgBox(
+      'Chưa cài được Antigravity CLI (agy).' + #13#10#13#10 +
+      'Kiểm tra kết nối mạng rồi chạy lại file cài này, hoặc mở Word → AI Assistant → bấm "Cài agy" trong khung chat, ' +
+      'hoặc tự chạy lệnh PowerShell:' + #13#10 + '  ' + AgyInstallCommand,
+      mbError, MB_OK, IDOK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    EnsureDotNet();
+    EnsureAgy();
+  end;
+end;
+
+{ The Ready page lists what will also be installed, so the UAC prompt is expected }
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo,
+  MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  Extra: String;
+begin
+  Result := MemoDirInfo;
+  Extra := '';
+  if not IsDotNet10DesktopInstalled() then
+    Extra := Extra + Space + 'Microsoft .NET 10 Desktop Runtime (x64) — tải qua mạng, Windows hỏi quyền quản trị (UAC) 1 lần' + NewLine;
+  if not IsAgyInstalled() then
+    Extra := Extra + Space + 'Antigravity CLI (agy) — tải qua mạng, cài cho tài khoản Windows này' + NewLine;
+  if Extra <> '' then
+    Result := Result + NewLine + NewLine + 'Sẽ cài thêm (máy đang thiếu):' + NewLine + Extra;
+end;
+
 function InitializeSetup(): Boolean;
 begin
-  if not IsDotNet10DesktopInstalled() then
-  begin
-    if MsgBox('Microsoft .NET 10 Desktop Runtime (x64) was not detected. This Add-in requires .NET 10 Desktop Runtime (x64) and 64-bit Office.'#13#10#13#10'Continue installation anyway?', mbConfirmation, MB_YESNO) = IDNO then
-    begin
-      Result := False;
-      Exit;
-    end;
-  end;
-
+  Result := True;
   if not IsWebView2Installed() then
   begin
-    if MsgBox('Microsoft Edge WebView2 Runtime is not detected on this machine.'#13#10#13#10'Continue installation anyway?', mbConfirmation, MB_YESNO) = IDNO then
-    begin
+    if SuppressibleMsgBox('Máy chưa có Microsoft Edge WebView2 Runtime (khung chat cần nó để hiển thị).' + #13#10 +
+                          'Tải tại: https://developer.microsoft.com/microsoft-edge/webview2' + #13#10#13#10 +
+                          'Vẫn tiếp tục cài?', mbConfirmation, MB_YESNO, IDYES) = IDNO then
       Result := False;
-      Exit;
-    end;
   end;
-
-  Result := True;
 end;
