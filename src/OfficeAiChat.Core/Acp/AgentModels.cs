@@ -1,10 +1,13 @@
+using OfficeAiChat.Core.Abstractions;
+
 namespace OfficeAiChat.Core.Acp;
 
 /// <summary>The agent process could not be started at all (e.g. agy without ACP); the add-in falls back to tags.</summary>
 public sealed class AgentUnavailableException(string message, Exception? inner = null) : InvalidOperationException(message, inner);
 
 /// <summary>An MCP server the agent should connect to for this session (the add-in's Office tools).</summary>
-public sealed record McpServerEndpoint(string Name, string Url, string BearerToken);
+/// <param name="Server">The in-process server, when there is one: lets the runner see when agy has fetched the tools.</param>
+public sealed record McpServerEndpoint(string Name, string Url, string BearerToken, OfficeAiChat.Core.Mcp.McpHttpServer? Server = null);
 
 /// <summary>One user request handled as one agent turn.</summary>
 public sealed record AgentTurnRequest(
@@ -15,7 +18,11 @@ public sealed record AgentTurnRequest(
     string? LinkedDirectory,
     bool Sandbox,
     McpServerEndpoint? OfficeTools,
-    int TimeoutSeconds = 600);
+    int TimeoutSeconds = 600)
+{
+    public IReadOnlyList<OfficeImagePayload>? Images { get; init; }
+    public string? WorkspaceFingerprint { get; init; }
+}
 
 public sealed record AgentUsage(long InputTokens, long OutputTokens, long CachedReadTokens, long ThoughtTokens, long TotalTokens);
 

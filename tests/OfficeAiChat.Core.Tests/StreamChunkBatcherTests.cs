@@ -18,8 +18,14 @@ public sealed class StreamChunkBatcherTests
         batcher.Add("chào ");
         batcher.Add("bạn");
 
-        await Task.Delay(80);
+        // Wait for the timer flush instead of a fixed delay: under a busy test run the 25 ms timer can fire late.
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (flushed.Count == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
 
+        await Task.Delay(60); // no second flush may follow
         Assert.Single(flushed);
         Assert.Equal("Xin chào bạn", flushed[0]);
     }

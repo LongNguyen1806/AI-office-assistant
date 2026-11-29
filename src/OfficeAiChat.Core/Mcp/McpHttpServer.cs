@@ -14,7 +14,9 @@ public sealed record McpTool(
     JsonObject InputSchema,
     Func<JsonObject, CancellationToken, Task<McpToolResult>> Handler);
 
-public sealed record McpToolResult(string Text, bool IsError = false);
+public sealed record McpImageContent(string Base64Data, string MimeType);
+
+public sealed record McpToolResult(string Text, bool IsError = false, IReadOnlyList<McpImageContent>? Images = null);
 
 /// <summary>
 /// Minimal MCP server (Streamable HTTP transport, JSON responses) bound to 127.0.0.1 on a random port.
@@ -25,6 +27,10 @@ public sealed class McpHttpServer : IAsyncDisposable
 {
     private const string ProtocolVersion = "2025-03-26";
     private const int MaxBodyBytes = 8 * 1024 * 1024;
+    private const int MaxHeaderBytes = 64 * 1024;
+    private const int MaxConnections = 16;
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(10);
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
     private readonly IReadOnlyList<McpTool> _tools;
@@ -32,6 +38,7 @@ public sealed class McpHttpServer : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly byte[] _tokenBytes;
     private Task? _acceptLoop;
+    private int _openConnections;
 
     public McpHttpServer(string serverName, IReadOnlyList<McpTool> tools)
     {
@@ -47,6 +54,60 @@ public sealed class McpHttpServer : IAsyncDisposable
     public string Token { get; }
 
     public string Url { get; private set; } = string.Empty;
+
+    private long _toolsListCount;
+    private readonly object _toolsListLock = new();
+    private TaskCompletionSource _toolsListed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>How many times an agent has fetched the tool list (tools/list) from this server.</summary>
+    public long ToolsListCount => Interlocked.Read(ref _toolsListCount);
+
+    /// <summary>
+    /// Waits until an agent fetches the tool list again after <paramref name="seenCount"/> fetches. This is the only
+    /// reliable sign that agy really has the office_* tools: it loads a session's MCP servers in the background, and
+    /// a prompt sent before that finishes runs without them (the model then answers "no office_* tools").
+    /// </summary>
+    public async Task<bool> WaitForToolsListAsync(long seenCount, TimeSpan timeout, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (ToolsListCount <= seenCount)
+        {
+            Task listed;
+            lock (_toolsListLock)
+            {
+                listed = _toolsListed.Task;
+            }
+
+            if (ToolsListCount > seenCount)
+            {
+                break;
+            }
+
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return false;
+            }
+
+            await Task.WhenAny(listed, Task.Delay(remaining, ct)).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+        }
+
+        return true;
+    }
+
+    private void NotifyToolsListed()
+    {
+        Interlocked.Increment(ref _toolsListCount);
+        TaskCompletionSource previous;
+        lock (_toolsListLock)
+        {
+            previous = _toolsListed;
+            _toolsListed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        previous.TrySetResult();
+    }
 
     public void Start()
     {
@@ -75,7 +136,25 @@ public sealed class McpHttpServer : IAsyncDisposable
                 break;
             }
 
-            _ = Task.Run(() => HandleConnectionAsync(client));
+            // A local program that opens many idle connections must not exhaust the add-in.
+            if (Interlocked.Increment(ref _openConnections) > MaxConnections)
+            {
+                Interlocked.Decrement(ref _openConnections);
+                client.Dispose();
+                continue;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleConnectionAsync(client).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _openConnections);
+                }
+            });
         }
     }
 
@@ -88,14 +167,42 @@ public sealed class McpHttpServer : IAsyncDisposable
                 var stream = client.GetStream();
                 while (!_cts.IsCancellationRequested)
                 {
-                    var request = await ReadRequestAsync(stream, _cts.Token).ConfigureAwait(false);
+                    HttpRequest? request;
+                    using (var idle = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+                    {
+                        // Keep-alive connections may sit idle while the model thinks; a request that has started
+                        // must arrive completely within ReadTimeout (slow or stalled senders are dropped).
+                        idle.CancelAfter(IdleTimeout);
+                        request = await ReadRequestAsync(stream, _tokenBytes, idle.Token).ConfigureAwait(false);
+                    }
+
                     if (request is null)
                     {
                         return;
                     }
 
+                    if (request.Unauthorized)
+                    {
+                        // Only /mcp answers 401; anything else (agy's OAuth discovery, GET /.well-known/
+                        // oauth-protected-resource[/mcp], sent without the token) is 404 = "no OAuth here".
+                        var refusal = IsMcpPath(request.Path) ? 401 : 404;
+                        if (HasBody(request.Headers))
+                        {
+                            // The body was not read (unauthenticated callers cannot make the add-in buffer 8 MB), so the
+                            // connection cannot be reused: say so, so the client does not send its next request into it.
+                            await WriteResponseAsync(stream, refusal, [], null, close: true).ConfigureAwait(false);
+                            return;
+                        }
+
+                        // No body: keep the connection. Closing it silently was the cause of agy sometimes never loading
+                        // the office_* tools — it reused the connection for tools/list, the request was lost, and the
+                        // model then answered "không có công cụ office_*".
+                        await WriteResponseAsync(stream, refusal, [], null).ConfigureAwait(false);
+                        continue;
+                    }
+
                     var (status, body, contentType) = await RouteAsync(request).ConfigureAwait(false);
-                    await WriteResponseAsync(stream, status, body, contentType).ConfigureAwait(false);
+                    await WriteResponseAsync(stream, status, body, contentType, close: request.Close).ConfigureAwait(false);
                     if (request.Close)
                     {
                         return;
@@ -109,16 +216,25 @@ public sealed class McpHttpServer : IAsyncDisposable
         }
     }
 
-    private sealed record HttpRequest(string Method, string Path, Dictionary<string, string> Headers, byte[] Body, bool Close);
+    private sealed record HttpRequest(string Method, string Path, Dictionary<string, string> Headers, byte[] Body, bool Close, bool Unauthorized = false);
 
-    private static async Task<HttpRequest?> ReadRequestAsync(NetworkStream stream, CancellationToken ct)
+    private static async Task<HttpRequest?> ReadRequestAsync(NetworkStream stream, byte[] expectedAuthorization, CancellationToken idleCt)
     {
         var header = new List<byte>(512);
         var buffer = new byte[1];
+        if (await stream.ReadAsync(buffer, idleCt).ConfigureAwait(false) == 0)
+        {
+            return null;
+        }
+
+        header.Add(buffer[0]);
+        using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(idleCt);
+        requestTimeout.CancelAfter(ReadTimeout);
+        var ct = requestTimeout.Token;
         while (!(header.Count >= 4 && header[^4] == '\r' && header[^3] == '\n' && header[^2] == '\r' && header[^1] == '\n'))
         {
             var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
-            if (read == 0 || header.Count > 64 * 1024)
+            if (read == 0 || header.Count > MaxHeaderBytes)
             {
                 return null;
             }
@@ -143,6 +259,15 @@ public sealed class McpHttpServer : IAsyncDisposable
             }
         }
 
+        var method = requestLine.Length > 0 ? requestLine[0] : string.Empty;
+        var path = requestLine.Length > 1 ? requestLine[1] : string.Empty;
+        var close = headers.TryGetValue("Connection", out var conn) && conn.Equals("close", StringComparison.OrdinalIgnoreCase);
+        if (!headers.TryGetValue("Authorization", out var auth) ||
+            !CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(auth), expectedAuthorization))
+        {
+            return new HttpRequest(method, path, headers, [], true, Unauthorized: true);
+        }
+
         var length = headers.TryGetValue("Content-Length", out var cl) && int.TryParse(cl, out var n) ? n : 0;
         if (length < 0 || length > MaxBodyBytes)
         {
@@ -162,16 +287,14 @@ public sealed class McpHttpServer : IAsyncDisposable
             offset += read;
         }
 
-        var close = headers.TryGetValue("Connection", out var conn) && conn.Equals("close", StringComparison.OrdinalIgnoreCase);
-        return new HttpRequest(
-            requestLine.Length > 0 ? requestLine[0] : string.Empty,
-            requestLine.Length > 1 ? requestLine[1] : string.Empty,
-            headers,
-            body,
-            close);
+        return new HttpRequest(method, path, headers, body, close);
     }
 
-    private static async Task WriteResponseAsync(NetworkStream stream, int status, byte[] body, string? contentType)
+    private static bool HasBody(Dictionary<string, string> headers) =>
+        headers.ContainsKey("Transfer-Encoding") ||
+        (headers.TryGetValue("Content-Length", out var cl) && (!int.TryParse(cl, out var n) || n != 0));
+
+    private static async Task WriteResponseAsync(NetworkStream stream, int status, byte[] body, string? contentType, bool close = false)
     {
         var reason = status switch { 200 => "OK", 202 => "Accepted", 401 => "Unauthorized", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Bad Request" };
         var head = new StringBuilder();
@@ -179,6 +302,11 @@ public sealed class McpHttpServer : IAsyncDisposable
         if (contentType is not null)
         {
             head.Append($"Content-Type: {contentType}\r\n");
+        }
+
+        if (close)
+        {
+            head.Append("Connection: close\r\n");
         }
 
         head.Append($"Content-Length: {body.Length}\r\n\r\n");
@@ -191,10 +319,11 @@ public sealed class McpHttpServer : IAsyncDisposable
         await stream.FlushAsync().ConfigureAwait(false);
     }
 
+    private static bool IsMcpPath(string rawPath) => string.Equals(rawPath.Split('?')[0], "/mcp", StringComparison.Ordinal);
+
     private async Task<(int Status, byte[] Body, string? ContentType)> RouteAsync(HttpRequest request)
     {
-        var path = request.Path.Split('?')[0];
-        if (!string.Equals(path, "/mcp", StringComparison.Ordinal))
+        if (!IsMcpPath(request.Path))
         {
             return (404, [], null);
         }
@@ -285,6 +414,7 @@ public sealed class McpHttpServer : IAsyncDisposable
                         });
                     }
 
+                    NotifyToolsListed();
                     return Result(id, new JsonObject { ["tools"] = list });
 
                 case "tools/call":
@@ -301,14 +431,36 @@ public sealed class McpHttpServer : IAsyncDisposable
                     {
                         toolResult = await target.Handler((JsonObject)args.DeepClone(), _cts.Token).ConfigureAwait(false);
                     }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or ArgumentException or IOException or TimeoutException or NotSupportedException)
+                    {
+                        // Expected refusals and tool errors: the message tells the agent what to do instead.
+                        toolResult = new McpToolResult($"{ex.GetType().Name}: {ex.Message}", IsError: true);
+                    }
                     catch (Exception ex)
                     {
-                        toolResult = new McpToolResult($"{ex.GetType().Name}: {ex.Message}", IsError: true);
+                        toolResult = new McpToolResult($"Lỗi nội bộ của công cụ ({ex.GetType().Name}).", IsError: true);
+                    }
+
+                    var content = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = toolResult.Text });
+                    if (toolResult.Images is { Count: > 0 })
+                    {
+                        foreach (var img in toolResult.Images)
+                        {
+                            if (!string.IsNullOrWhiteSpace(img.Base64Data) && !string.IsNullOrWhiteSpace(img.MimeType))
+                            {
+                                content.Add(new JsonObject
+                                {
+                                    ["type"] = "image",
+                                    ["data"] = img.Base64Data,
+                                    ["mimeType"] = img.MimeType
+                                });
+                            }
+                        }
                     }
 
                     return Result(id, new JsonObject
                     {
-                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = toolResult.Text }),
+                        ["content"] = content,
                         ["isError"] = toolResult.IsError
                     });
 
@@ -319,7 +471,7 @@ public sealed class McpHttpServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            return Error(id, -32603, ex.Message);
+            return Error(id, -32603, $"Internal error ({ex.GetType().Name})");
         }
     }
 

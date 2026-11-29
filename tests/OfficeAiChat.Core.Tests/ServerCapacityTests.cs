@@ -133,12 +133,12 @@ public sealed class ServerCapacityTests : IDisposable
 
         try
         {
-            var client = new AgyCliClient(() => cmd, serverBusyGrace: TimeSpan.FromSeconds(4));
+            var client = new AgyCliClient(() => cmd, serverBusyGrace: TimeSpan.FromSeconds(8));
             var events = new List<AgyStreamEvent>();
             var sw = Stopwatch.StartNew();
 
             // A short activity timeout must not cut the retries short either.
-            await foreach (var ev in client.StreamPromptAsync(new AgyRequest("hello", "m", TimeoutSeconds: 2)))
+            await foreach (var ev in client.StreamPromptAsync(new AgyRequest("hello", "m", TimeoutSeconds: 5)))
             {
                 events.Add(ev);
             }
@@ -150,7 +150,7 @@ public sealed class ServerCapacityTests : IDisposable
             var last = events[^1];
             Assert.True(last.IsComplete);
             Assert.Contains("No capacity", last.ErrorMessage);
-            Assert.True(sw.Elapsed >= TimeSpan.FromSeconds(4), $"stopped too early: {sw.Elapsed}");
+            Assert.True(sw.Elapsed >= TimeSpan.FromSeconds(8), $"stopped too early: {sw.Elapsed}");
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(25), $"took {sw.Elapsed}");
         }
         finally

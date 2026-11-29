@@ -497,20 +497,24 @@ public sealed partial class AgyCliClient : IAgyClient
             psi.ArgumentList.Add(logFilePath);
         }
 
-        if (linkedDir is not null)
+        foreach (var dir in ResolveLinkedDirectories(request.LinkedFolderPath))
         {
             psi.ArgumentList.Add("--add-dir");
-            psi.ArgumentList.Add(linkedDir);
+            psi.ArgumentList.Add(dir);
         }
 
         return psi;
     }
 
-    public async Task<IReadOnlyList<AgyModelOption>> ListModelsAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Runs `agy models` once: the model list, and whether agy is installed and signed in
+    /// (listing models needs a valid sign-in).
+    /// </summary>
+    public async Task<AgyProbeResult> ProbeAsync(CancellationToken cancellationToken = default)
     {
         var exePath = _executablePathProvider();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
 
         var psi = new ProcessStartInfo
         {
@@ -524,26 +528,33 @@ public sealed partial class AgyCliClient : IAgyClient
             CreateNoWindow = true
         };
         ApplyAddInEnvironment(psi);
+        // agy's own log of this run: signed out, the output only says "Fetching available models...", the log
+        // says "not logged into Antigravity"; offline it shows the network error; signed in, the account.
+        var probeLog = Path.Combine(Path.GetTempPath(), $"officeai-agy-probe-{Guid.NewGuid():N}.log");
+        psi.ArgumentList.Add("--log-file");
+        psi.ArgumentList.Add(probeLog);
         psi.ArgumentList.Add("models");
 
         using var process = new Process { StartInfo = psi };
         try
         {
-            if (!process.Start())
+            try
             {
-                return [];
+                if (!process.Start())
+                {
+                    return new AgyProbeResult(AgySetupState.Unknown, []);
+                }
+            }
+            catch (Exception ex) when (AgySetup.IsMissingAgyError(ex))
+            {
+                return new AgyProbeResult(AgySetupState.AgyMissing, [], ex.Message);
             }
 
             var outputTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
             await process.WaitForExitAsync(timeoutCts.Token);
             var stdout = await outputTask;
-            _ = await stderrTask;
-
-            if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
-            {
-                return [];
-            }
+            var stderr = await stderrTask;
 
             var results = new List<AgyModelOption>();
             foreach (var rawLine in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
@@ -562,12 +573,94 @@ public sealed partial class AgyCliClient : IAgyClient
                 }
             }
 
-            return results;
+            var state = AgySetup.Classify(process.ExitCode, stdout, stderr, results.Count, ReadSharedText(probeLog), out var account);
+            var detail = state == AgySetupState.Ready ? string.Empty : (stderr.Length > 0 ? stderr : stdout).Trim();
+            return new AgyProbeResult(state, process.ExitCode == 0 ? results : [], detail.Length > 600 ? detail[..600] : detail, account);
         }
         catch
         {
             TryKillProcess(process);
-            return [];
+            return new AgyProbeResult(AgySetupState.Unknown, []);
+        }
+        finally
+        {
+            try { File.Delete(probeLog); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// The account's usage limits and AI credits: agy answers its read-only slash commands in print mode with one
+    /// tab-separated record per line (`agy -p "/quota"`, `agy -p "/credits"`). Both run at once (~3–5 s each).
+    /// Null when agy is missing, not signed in, offline, or printed nothing usable.
+    /// </summary>
+    public async Task<AgyQuotaReport?> GetQuotaAsync(CancellationToken cancellationToken = default)
+    {
+        var quotaTask = RunPrintCommandAsync("/quota", cancellationToken);
+        var creditsTask = RunPrintCommandAsync("/credits", cancellationToken);
+        var quota = await quotaTask.ConfigureAwait(false);
+        var credits = await creditsTask.ConfigureAwait(false);
+        var limits = AgyQuotaParser.ParseLimits(quota);
+        var (remaining, upgrade) = AgyQuotaParser.ParseCredits(credits);
+        return limits.Count == 0 && remaining is null
+            ? null
+            : new AgyQuotaReport(limits, remaining, upgrade, DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>Output of `agy -p &lt;command&gt;` (exit code 0 only); null on failure or after 20 s.</summary>
+    private async Task<string?> RunPrintCommandAsync(string command, CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+        var psi = new ProcessStartInfo
+        {
+            FileName = _executablePathProvider(),
+            WorkingDirectory = GetIsolatedWorkspaceDirectory(),
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Utf8NoBom,
+            StandardErrorEncoding = Utf8NoBom,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        ApplyAddInEnvironment(psi);
+        psi.ArgumentList.Add("-p");
+        psi.ArgumentList.Add(command);
+
+        using var process = new Process { StartInfo = psi };
+        try
+        {
+            if (!process.Start())
+            {
+                return null;
+            }
+
+            var outputTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            var stdout = await outputTask.ConfigureAwait(false);
+            _ = await stderrTask.ConfigureAwait(false);
+            return process.ExitCode == 0 ? stdout : null;
+        }
+        catch
+        {
+            TryKillProcess(process);
+            return null;
+        }
+    }
+
+    /// <summary>A file another process may still hold open (agy's log); null when it cannot be read.</summary>
+    private static string? ReadSharedText(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Utf8NoBom);
+            return reader.ReadToEnd();
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -610,29 +703,13 @@ public sealed partial class AgyCliClient : IAgyClient
             : $"Quá thời gian chờ ({timeoutSeconds}s).";
     }
 
-    public static string? ResolveLinkedDirectory(string? linkedPath)
-    {
-        if (string.IsNullOrWhiteSpace(linkedPath))
-        {
-            return null;
-        }
+    /// <summary>The first linked folder (or the folder of the first linked file); null when nothing linked exists.</summary>
+    public static string? ResolveLinkedDirectory(string? linkedPath) =>
+        OfficeAiChat.Core.Scripting.LinkedPaths.PrimaryDirectory(linkedPath);
 
-        if (Directory.Exists(linkedPath))
-        {
-            return linkedPath;
-        }
-
-        if (File.Exists(linkedPath))
-        {
-            var parent = Path.GetDirectoryName(linkedPath);
-            if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
-            {
-                return parent;
-            }
-        }
-
-        return null;
-    }
+    /// <summary>Every folder agy needs for the linked items (one --add-dir each).</summary>
+    public static IReadOnlyList<string> ResolveLinkedDirectories(string? linkedPath) =>
+        OfficeAiChat.Core.Scripting.LinkedPaths.Directories(linkedPath);
 
     public const string RulesFileName = "GEMINI.md";
 
@@ -697,20 +774,7 @@ public sealed partial class AgyCliClient : IAgyClient
                 return;
             }
 
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, content, Utf8NoBom);
-            try
-            {
-                File.Move(tmp, path, overwrite: true);
-            }
-            finally
-            {
-                if (File.Exists(tmp))
-                {
-                    File.Delete(tmp);
-                }
-            }
+            OfficeAiChat.Core.IO.AtomicFile.WriteAllText(path, content);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

@@ -12,6 +12,41 @@ namespace OfficeAiChat.Core.Acp;
 /// </summary>
 public sealed class AgyAcpRunner : IAgentRunner
 {
+    /// <summary>
+    /// agy data folder of the add-in (relative to ~/.gemini). Its own settings.json sets toolPermission=request-review,
+    /// so the user's global agy setting (often "always-proceed") never applies to the add-in: every edit and command
+    /// of agy's built-in tools is sent to <see cref="AgentPermissionPolicy"/>. Sign-in is shared with the normal agy.
+    /// </summary>
+    public const string AgentAppDataDirName = "officeai-agy";
+
+    public static string AgentDataDirectory =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", AgentAppDataDirName);
+
+    /// <summary>Writes the add-in's agy settings (tool permission review) before agy starts.</summary>
+    internal static void EnsureAgentSettings(string? directory = null)
+    {
+        var dir = directory ?? AgentDataDirectory;
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "settings.json");
+        JsonObject settings;
+        try
+        {
+            settings = File.Exists(path) && JsonNode.Parse(File.ReadAllText(path)) is JsonObject existing ? existing : new JsonObject();
+        }
+        catch (Exception)
+        {
+            settings = new JsonObject();
+        }
+
+        if (settings["toolPermission"]?.GetValue<string>() == "request-review")
+        {
+            return;
+        }
+
+        settings["toolPermission"] = "request-review";
+        OfficeAiChat.Core.IO.AtomicFile.WriteAllText(path, settings.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+    }
+
     private readonly Func<string> _executablePathProvider;
     private readonly TimeSpan _serverBusyGrace;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -27,10 +62,12 @@ public sealed class AgyAcpRunner : IAgentRunner
     private string? _sessionId;
     private string? _sessionModel;
     private string? _sessionToolsUrl;
+    private bool _supportsPromptImages;
 
     // Turn state (only one turn at a time, guarded by _gate).
     private volatile bool _turnActive;
     private Action<AgentEvent>? _sink;
+    private AgentPermissionScope _permissionScope = new(null, null, null);
     private readonly StringBuilder _turnText = new();
     private long _lastProgressTicks;
 
@@ -51,6 +88,9 @@ public sealed class AgyAcpRunner : IAgentRunner
 
     /// <summary>Number of times an agent process was started (one per pane unless the linked folder/sandbox changes).</summary>
     public int ProcessStarts { get; private set; }
+
+    /// <summary>True when the active ACP agent advertised <c>promptCapabilities.image = true</c> in <c>initialize</c>.</summary>
+    public bool SupportsPromptImages => _supportsPromptImages;
 
     public async Task<AgentTurnResult> RunTurnAsync(AgentTurnRequest request, Action<AgentEvent>? onEvent, CancellationToken cancellationToken)
     {
@@ -73,7 +113,7 @@ public sealed class AgyAcpRunner : IAgentRunner
 
     private async Task EnsureProcessAsync(AgentTurnRequest request, CancellationToken ct)
     {
-        var key = $"{request.WorkspaceDirectory}|{request.LinkedDirectory}|{request.Sandbox}";
+        var key = $"{request.WorkspaceDirectory}|{request.LinkedDirectory}|{request.Sandbox}|{request.WorkspaceFingerprint}";
         if (_connection is { IsClosed: false } && key == _launchKey)
         {
             return;
@@ -84,6 +124,7 @@ public sealed class AgyAcpRunner : IAgentRunner
         _sessionId = null;
         _sessionModel = null;
         _sessionToolsUrl = null;
+        _toolsConfirmedFor = null;
 
         Stream toAgent, fromAgent;
         if (_transportFactory is not null)
@@ -104,13 +145,17 @@ public sealed class AgyAcpRunner : IAgentRunner
                 CreateNoWindow = true
             };
             OfficeAiChat.Core.Agy.AgyCliClient.ApplyAddInEnvironment(psi);
+            EnsureAgentSettings();
             psi.ArgumentList.Add("acp");
+            psi.ArgumentList.Add("--app-data-dir");
+            psi.ArgumentList.Add(AgentAppDataDirName);
             psi.ArgumentList.Add("--log-file");
             psi.ArgumentList.Add(_logFilePath);
-            if (!string.IsNullOrWhiteSpace(request.LinkedDirectory))
+            // LinkedDirectory may list several folders joined with '|': one --add-dir each.
+            foreach (var dir in OfficeAiChat.Core.Scripting.LinkedPaths.Split(request.LinkedDirectory))
             {
                 psi.ArgumentList.Add("--add-dir");
-                psi.ArgumentList.Add(request.LinkedDirectory);
+                psi.ArgumentList.Add(dir);
             }
 
             if (request.Sandbox)
@@ -153,7 +198,7 @@ public sealed class AgyAcpRunner : IAgentRunner
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
         try
         {
-            await _connection.RequestAsync("initialize", new JsonObject
+            var initResult = await _connection.RequestAsync("initialize", new JsonObject
             {
                 ["protocolVersion"] = 1,
                 ["clientCapabilities"] = new JsonObject
@@ -163,9 +208,11 @@ public sealed class AgyAcpRunner : IAgentRunner
                 },
                 ["clientInfo"] = new JsonObject { ["name"] = "Office AI", ["version"] = "1.0" }
             }, timeout.Token).ConfigureAwait(false);
+            _supportsPromptImages = initResult?["agentCapabilities"]?["promptCapabilities"]?["image"]?.GetValue<bool>() == true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            _supportsPromptImages = false;
             var detail = StderrText();
             await StopProcessAsync().ConfigureAwait(false);
             throw new AgentUnavailableException(
@@ -175,6 +222,7 @@ public sealed class AgyAcpRunner : IAgentRunner
 
     private async Task StopProcessAsync()
     {
+        _supportsPromptImages = false;
         var connection = _connection;
         _connection = null;
         if (connection is not null)
@@ -235,13 +283,17 @@ public sealed class AgyAcpRunner : IAgentRunner
     {
         var toolsUrl = request.OfficeTools?.Url;
         var wanted = string.IsNullOrWhiteSpace(request.SessionId) ? null : request.SessionId.Trim();
-        if (_sessionId is not null && toolsUrl == _sessionToolsUrl &&
-            (wanted is null || string.Equals(wanted, _sessionId, StringComparison.OrdinalIgnoreCase)))
+        // No conversation id = the chat has no agy conversation yet (new chat, or history was compacted):
+        // always start a fresh one instead of continuing whatever this process talked about last.
+        if (_sessionId is not null && wanted is not null && toolsUrl == _sessionToolsUrl &&
+            string.Equals(wanted, _sessionId, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
         var connection = _connection!;
+        var toolsServer = request.OfficeTools?.Server;
+        var listedBefore = toolsServer?.ToolsListCount ?? 0;
         if (wanted is not null)
         {
             try
@@ -256,6 +308,7 @@ public sealed class AgyAcpRunner : IAgentRunner
                 _sessionModel = null;
                 _sessionToolsUrl = toolsUrl;
                 await SetAutoModeAsync(ct).ConfigureAwait(false);
+                await EnsureToolsLoadedAsync(toolsServer, listedBefore, onEvent, ct).ConfigureAwait(false);
                 return false;
             }
             catch (AcpException)
@@ -275,18 +328,48 @@ public sealed class AgyAcpRunner : IAgentRunner
         _sessionModel = created?["models"]?["currentModelId"]?.GetValue<string>();
         _sessionToolsUrl = toolsUrl;
         await SetAutoModeAsync(ct).ConfigureAwait(false);
+        await EnsureToolsLoadedAsync(toolsServer, listedBefore, onEvent, ct).ConfigureAwait(false);
         return true;
+    }
+
+    /// <summary>How long a new session may take to fetch the office_* tools before the turn goes on without them.</summary>
+    internal static TimeSpan ToolsLoadTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The tool server this agy process has already fetched the tools from (agy fetches once per process).</summary>
+    private OfficeAiChat.Core.Mcp.McpHttpServer? _toolsConfirmedFor;
+
+    /// <summary>
+    /// agy loads a session's MCP servers in the background: a prompt sent before that finishes runs without the office_*
+    /// tools and the model answers "không có công cụ office_*". So on the first session of each agy process, wait until
+    /// agy has actually fetched tools/list from our server (about 1 s). Later sessions of the same process reuse them.
+    /// </summary>
+    private async Task EnsureToolsLoadedAsync(OfficeAiChat.Core.Mcp.McpHttpServer? server, long listedBefore, Action<AgentEvent>? onEvent, CancellationToken ct)
+    {
+        if (server is null || ReferenceEquals(server, _toolsConfirmedFor))
+        {
+            return;
+        }
+
+        if (await server.WaitForToolsListAsync(listedBefore, ToolsLoadTimeout, ct).ConfigureAwait(false))
+        {
+            _toolsConfirmedFor = server;
+            return;
+        }
+
+        onEvent?.Invoke(new AgentEvent(AgentEventKind.Status,
+            $"⚠ agy chưa nạp bộ công cụ Office sau {ToolsLoadTimeout.TotalSeconds:0} giây; lượt này có thể không sửa được tài liệu."));
     }
 
     private async Task SetAutoModeAsync(CancellationToken ct)
     {
-        // The user chose full agent permissions; the add-in also answers any permission request with "allow".
+        // "default" asks before edits and commands; AgentPermissionPolicy answers each request.
+        // ("auto" would let agy approve edits and commands it considers safe on its own.)
         try
         {
             await _connection!.RequestAsync("session/set_mode", new JsonObject
             {
                 ["sessionId"] = _sessionId,
-                ["modeId"] = "auto"
+                ["modeId"] = "default"
             }, ct).ConfigureAwait(false);
         }
         catch (AcpException)
@@ -324,6 +407,7 @@ public sealed class AgyAcpRunner : IAgentRunner
         var connection = _connection!;
         _turnText.Clear();
         _sink = onEvent;
+        _permissionScope = new AgentPermissionScope(request.LinkedDirectory, request.WorkspaceDirectory, AgentDataDirectory);
         Interlocked.Exchange(ref _lastProgressTicks, Environment.TickCount64);
         _turnActive = true;
 
@@ -337,10 +421,27 @@ public sealed class AgyAcpRunner : IAgentRunner
 
         try
         {
+            var promptBlocks = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = request.Prompt });
+            if (_supportsPromptImages && request.Images is { Count: > 0 })
+            {
+                foreach (var img in request.Images)
+                {
+                    if (!string.IsNullOrWhiteSpace(img.Base64Data) && !string.IsNullOrWhiteSpace(img.MimeType))
+                    {
+                        promptBlocks.Add(new JsonObject
+                        {
+                            ["type"] = "image",
+                            ["data"] = img.Base64Data,
+                            ["mimeType"] = img.MimeType
+                        });
+                    }
+                }
+            }
+
             var promptTask = connection.RequestAsync("session/prompt", new JsonObject
             {
                 ["sessionId"] = _sessionId,
-                ["prompt"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = request.Prompt })
+                ["prompt"] = promptBlocks
             }, CancellationToken.None);
 
             var finished = await Task.WhenAny(promptTask, Task.Delay(Timeout.Infinite, turnCts.Token)).ConfigureAwait(false);
@@ -535,6 +636,29 @@ public sealed class AgyAcpRunner : IAgentRunner
                 var title = update?["title"]?.GetValue<string>() ?? "công cụ";
                 _sink?.Invoke(new AgentEvent(AgentEventKind.ToolStarted, title));
                 break;
+
+            case "tool_call_update":
+                var updateStatus = update?["status"]?.GetValue<string>();
+                if (string.Equals(updateStatus, "failed", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(updateStatus, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    var failedTitle = update?["title"]?.GetValue<string>() ?? "công cụ";
+                    var rawDetail = update?["rawOutput"]?.ToString() ?? update?["content"]?.ToString();
+                    var compactDetail = string.IsNullOrWhiteSpace(rawDetail)
+                        ? string.Empty
+                        : rawDetail.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    if (compactDetail.Length > 200)
+                    {
+                        compactDetail = compactDetail[..200] + "…";
+                    }
+
+                    var statusText = string.IsNullOrWhiteSpace(compactDetail)
+                        ? $"⚠ Công cụ báo lỗi: {failedTitle}"
+                        : $"⚠ Công cụ báo lỗi: {failedTitle} — {compactDetail}";
+                    _sink?.Invoke(new AgentEvent(AgentEventKind.Status, statusText));
+                }
+
+                break;
         }
     }
 
@@ -542,15 +666,16 @@ public sealed class AgyAcpRunner : IAgentRunner
     {
         if (method == "session/request_permission")
         {
-            // Full agent permissions (user's choice): pick an "allow" option.
-            var options = parameters?["options"] as JsonArray ?? [];
-            var chosen = options.OfType<JsonObject>().FirstOrDefault(o => o["kind"]?.GetValue<string>() == "allow_once")
-                         ?? options.OfType<JsonObject>().FirstOrDefault(o => o["kind"]?.GetValue<string>()?.StartsWith("allow", StringComparison.Ordinal) == true)
-                         ?? options.OfType<JsonObject>().FirstOrDefault();
-            JsonNode outcome = chosen is null
-                ? new JsonObject { ["outcome"] = "cancelled" }
-                : new JsonObject { ["outcome"] = "selected", ["optionId"] = chosen["optionId"]?.DeepClone() };
-            return Task.FromResult<JsonNode?>(new JsonObject { ["outcome"] = outcome });
+            var toolCall = parameters?["toolCall"];
+            var decision = AgentPermissionPolicy.Decide(toolCall, _permissionScope);
+            if (!decision.Allow)
+            {
+                var title = toolCall?["title"]?.GetValue<string>() ?? toolCall?["name"]?.GetValue<string>() ?? "công cụ";
+                if (title.Length > 100) title = title[..100] + "…";
+                _sink?.Invoke(new AgentEvent(AgentEventKind.Status, $"⛔ Đã chặn: {title} — {decision.Reason}"));
+            }
+
+            return Task.FromResult<JsonNode?>(AgentPermissionPolicy.Answer(parameters, decision));
         }
 
         throw new AcpException(-32601, $"Office AI không hỗ trợ {method}.");
@@ -582,6 +707,23 @@ public sealed class AgyAcpRunner : IAgentRunner
         }
 
         try { File.Delete(path); } catch { }
+    }
+
+    /// <summary>
+    /// Stops the running agy process: it keeps the signed-in account in memory, so after a logout or an account
+    /// switch the next turn must start a fresh one (which happens by itself on the next RunTurnAsync).
+    /// </summary>
+    public async Task ResetProcessAsync()
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopProcessAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()

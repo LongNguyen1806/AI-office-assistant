@@ -15,7 +15,13 @@ internal static class DiagnosticsLogger
     private static readonly object LogGate = new();
     private static bool _prunedThisSession;
 
-    public static void LogError(string context, Exception ex)
+    public static void LogError(string context, Exception ex) =>
+        Write($"{context}: {ex.GetType().Name} - {ex.Message}");
+
+    /// <summary>A plain diagnostic line (no exception), e.g. what an agy command printed.</summary>
+    public static void LogInfo(string message) => Write(message);
+
+    private static void Write(string text)
     {
         try
         {
@@ -25,8 +31,7 @@ internal static class DiagnosticsLogger
                 PruneOldLogsOnceLocked();
 
                 var logFile = Path.Combine(LogDirectory, $"addin_{DateTime.UtcNow:yyyyMMdd}.log");
-                var line = $"[{DateTime.UtcNow:O}] {context}: {ex.GetType().Name} - {ex.Message}{Environment.NewLine}";
-                File.AppendAllText(logFile, line);
+                File.AppendAllText(logFile, $"[{DateTime.UtcNow:O}] {text}{Environment.NewLine}");
             }
         }
         catch

@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
+using OfficeAiChat.Adapters.Scripting;
 using OfficeAiChat.AddIn.Com;
 using OfficeAiChat.AddIn.Services;
 
@@ -24,8 +25,19 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
     private sealed class PaneEntry
     {
         public required object Window { get; init; }
+
+        /// <summary>The document window's handle (stable, unlike Excel's COM window objects); 0 if unreadable.</summary>
+        public long WindowHandle { get; init; }
+
         public required CustomTaskPane Pane { get; init; }
         public TaskPaneControl? Control { get; set; }
+        public System.Windows.Forms.Timer? ResizeGuardTimer { get; set; }
+
+        /// <summary>Pixels Office's pane frame takes around the control (Pane.Width − control width), 0 = not measured yet.</summary>
+        public int FramePixels { get; set; }
+
+        /// <summary>Re-checks left after a width correction (Office can ignore a resize while the mouse is still down).</summary>
+        public int GuardRetries { get; set; }
     }
 
     private readonly List<PaneEntry> _panes = [];
@@ -36,6 +48,7 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
     public void OnConnection(object Application, ext_ConnectMode ConnectMode, object AddInInst, ref Array custom)
     {
         _application = Application;
+        OfficeAiChat.Core.Performance.PerfLog.Sink ??= DiagnosticsLogger.LogInfo;
     }
 
     public void OnDisconnection(ext_DisconnectMode RemoveMode, ref Array custom)
@@ -79,6 +92,24 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                           getImage="GetAiIcon"
                           onAction="OnPinFromContextMenu" />
                 </contextMenu>
+                <contextMenu idMso="ContextMenuPicture">
+                  <button id="CtxPinExcelPicToAi"
+                          label="Ghim vào AI Chat"
+                          getImage="GetAiIcon"
+                          onAction="OnPinFromContextMenu" />
+                </contextMenu>
+                <contextMenu idMso="ContextMenuShape">
+                  <button id="CtxPinExcelShapeToAi"
+                          label="Ghim vào AI Chat"
+                          getImage="GetAiIcon"
+                          onAction="OnPinFromContextMenu" />
+                </contextMenu>
+                <contextMenu idMso="ContextMenuChartArea">
+                  <button id="CtxPinExcelChartToAi"
+                          label="Ghim vào AI Chat"
+                          getImage="GetAiIcon"
+                          onAction="OnPinFromContextMenu" />
+                </contextMenu>
               </contextMenus>
             """;
         }
@@ -95,6 +126,12 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                 </contextMenu>
                 <contextMenu idMso="ContextMenuShape">
                   <button id="CtxPinPptShapeToAi"
+                          label="Ghim vào AI Chat"
+                          getImage="GetAiIcon"
+                          onAction="OnPinFromContextMenu" />
+                </contextMenu>
+                <contextMenu idMso="ContextMenuPicture">
+                  <button id="CtxPinPptPicToAi"
                           label="Ghim vào AI Chat"
                           getImage="GetAiIcon"
                           onAction="OnPinFromContextMenu" />
@@ -119,6 +156,18 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
             </contextMenu>
             <contextMenu idMso="ContextMenuList">
               <button id="CtxPinListToAi"
+                      label="Ghim vào AI Chat"
+                      getImage="GetAiIcon"
+                      onAction="OnPinFromContextMenu" />
+            </contextMenu>
+            <contextMenu idMso="ContextMenuPicture">
+              <button id="CtxPinWordPicToAi"
+                      label="Ghim vào AI Chat"
+                      getImage="GetAiIcon"
+                      onAction="OnPinFromContextMenu" />
+            </contextMenu>
+            <contextMenu idMso="ContextMenuShape">
+              <button id="CtxPinWordShapeToAi"
                       label="Ghim vào AI Chat"
                       getImage="GetAiIcon"
                       onAction="OnPinFromContextMenu" />
@@ -189,6 +238,11 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                     try { entry.Pane.Visible = isPressed; } catch { }
                 }
             }
+
+            if (entry is not null && isPressed)
+            {
+                EnsureOpenWidth(entry);
+            }
         }
 
         _ribbonUi?.InvalidateControl("BtnToggleAiPane");
@@ -215,6 +269,11 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                     {
                         entry.Pane.Visible = true;
                     }
+                }
+
+                if (entry is not null)
+                {
+                    EnsureOpenWidth(entry);
                 }
 
                 _ribbonUi?.InvalidateControl("BtnToggleAiPane");
@@ -263,19 +322,75 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
     }
 
     /// <summary>Narrowest pane (in CSS px of the chat UI) at which status titles and buttons still fit on one line.</summary>
-    private const int MinPaneCssWidth = 360;
+    private const int MinPaneCssWidth = 416;
+
+    /// <summary>Room a newly opened pane gets above the minimum (CSS px), so it does not open right at the limit.</summary>
+    private const int OpenExtraCssWidth = 24;
+
+    /// <summary>
+    /// Office's pane frame (border + splitter) before it could be measured, in CSS px. Measured on Word at 125%:
+    /// Pane.Width 418 → pane window 418 px, control 402 px → 16 px ≈ 13 CSS px.
+    /// </summary>
+    private const int DefaultFrameCssWidth = 13;
 
     private bool _enforcingWidth;
 
-    private void EnforceMinimumWidth(PaneEntry entry)
+    internal static int CssToPixels(int cssPx, int deviceDpi) => (int)Math.Ceiling(cssPx * Math.Max(96, deviceDpi) / 96.0);
+
+    /// <summary>Control pixels the chat needs at the control's DPI.</summary>
+    internal static int MinPanePixels(int deviceDpi) => CssToPixels(MinPaneCssWidth, deviceDpi);
+
+    /// <summary>
+    /// Pane.Width that gives the control <paramref name="controlPx"/> pixels. CustomTaskPane.Width is in PHYSICAL pixels of
+    /// the whole pane, frame included — not in 96-DPI units. Measured on Word at 125% (DPI 120): Width 418 gave a 418 px
+    /// pane and a 402 px control, while the chat needs 416 × 1.25 = 520 px; the old 96-DPI conversion (520 × 0.8 + 2 = 418)
+    /// therefore always left the chat clipped, on first open and after every snap-back.
+    /// </summary>
+    internal static int PaneWidthFor(int controlPx, int framePx) => controlPx + Math.Max(0, framePx);
+
+    /// <summary>The pane frame in pixels: measured from the live pane when the control has a real width, else the last
+    /// measurement, else the default.</summary>
+    private static int FramePixelsOf(PaneEntry entry, System.Windows.Forms.Control control)
     {
-        if (_enforcingWidth || entry.Control is null)
+        try
+        {
+            if (control.Width >= 100)
+            {
+                var frame = entry.Pane.Width - control.Width;
+                if (frame is >= 0 and <= 200)
+                {
+                    entry.FramePixels = frame;
+                    return frame;
+                }
+            }
+        }
+        catch
+        {
+            // Pane not ready.
+        }
+
+        return entry.FramePixels > 0 ? entry.FramePixels : CssToPixels(DefaultFrameCssWidth, control.DeviceDpi);
+    }
+
+    /// <summary>
+    /// Widens a left/right docked pane whose control is narrower than <paramref name="wantCssWidth"/> (default: the
+    /// minimum). The missing pixels are added exactly (target = wanted control px + frame), so it is right at any scale;
+    /// if Office still lands short (e.g. mid-drag), the retry measures again and adds the rest.
+    /// </summary>
+    private void EnforceMinimumWidth(PaneEntry entry, int wantCssWidth = MinPaneCssWidth)
+    {
+        if (_enforcingWidth || entry.Control is null || entry.Control.IsDisposed)
         {
             return;
         }
 
         try
         {
+            if (!entry.Pane.Visible)
+            {
+                return;
+            }
+
             var dock = entry.Pane.DockPosition;
             if (dock is not (MsoCTPDockPosition.msoCTPDockPositionLeft or MsoCTPDockPosition.msoCTPDockPositionRight))
             {
@@ -283,20 +398,31 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
             }
 
             var control = entry.Control;
-            var minPx = (int)Math.Ceiling(MinPaneCssWidth * control.DeviceDpi / 96.0);
-            if (control.Width <= 0 || control.Width >= minPx)
+            var wantPx = CssToPixels(Math.Max(MinPaneCssWidth, wantCssWidth), control.DeviceDpi);
+            if (control.Width >= wantPx)
             {
+                entry.GuardRetries = 0;
                 return;
             }
 
-            // Pane.Width may use different units than the control's pixels; scale by the current ratio.
-            var ratio = entry.Pane.Width / (double)control.Width;
+            var target = PaneWidthFor(wantPx, FramePixelsOf(entry, control));
+            target = Math.Min(target, wantPx * 3); // sanity cap: never an absurd width from a bad reading
+
             _enforcingWidth = true;
-            entry.Pane.Width = (int)Math.Ceiling(minPx * ratio);
+            entry.Pane.Width = target;
+
+            // Office may ignore the resize while the user still holds the splitter: look again shortly.
+            if (entry.GuardRetries < 5)
+            {
+                entry.GuardRetries++;
+                entry.ResizeGuardTimer?.Stop();
+                entry.ResizeGuardTimer?.Start();
+            }
         }
-        catch
+        catch (Exception ex)
         {
             // Pane being closed or not yet docked.
+            DiagnosticsLogger.LogError("EnforceMinimumWidth", ex);
         }
         finally
         {
@@ -336,30 +462,29 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
         }
     }
 
+    /// <summary>
+    /// The pane of this document window. Matched by window handle: Excel returns a new COM object for the same
+    /// window on every call, so COM identity never matched and each ribbon click / "Ghim vào AI Chat" opened
+    /// another pane in the same window.
+    /// </summary>
     private PaneEntry? FindEntry(object? window)
     {
-        return window is null ? null : _panes.FirstOrDefault(e => IsSameComObject(e.Window, window));
-    }
-
-    private static bool IsSameComObject(object a, object b)
-    {
-        if (ReferenceEquals(a, b))
+        if (window is null)
         {
-            return true;
+            return null;
         }
 
-        try
+        var handle = OfficeAiChat.Adapters.OfficeWindowIdentity.HandleOf(window);
+        if (handle != 0)
         {
-            var pa = Marshal.GetIUnknownForObject(a);
-            var pb = Marshal.GetIUnknownForObject(b);
-            Marshal.Release(pa);
-            Marshal.Release(pb);
-            return pa == pb;
+            var byHandle = _panes.FirstOrDefault(e => e.WindowHandle == handle);
+            if (byHandle is not null)
+            {
+                return byHandle;
+            }
         }
-        catch
-        {
-            return false;
-        }
+
+        return _panes.FirstOrDefault(e => OfficeAiChat.Adapters.OfficeWindowIdentity.IsSameWindow(window, handle, e.Window));
     }
 
     /// <summary>Drops panes whose document window has been closed.</summary>
@@ -382,6 +507,18 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
     private void RemoveEntry(PaneEntry entry)
     {
         _panes.Remove(entry);
+        if (entry.ResizeGuardTimer is not null)
+        {
+            try
+            {
+                entry.ResizeGuardTimer.Stop();
+                entry.ResizeGuardTimer.Dispose();
+            }
+            catch { }
+
+            entry.ResizeGuardTimer = null;
+        }
+
         try { entry.Pane.Delete(); } catch { }
         if (entry.Control is not null)
         {
@@ -412,15 +549,20 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                 window);
 
             pane.DockPosition = MsoCTPDockPosition.msoCTPDockPositionRight;
-            pane.Width = 400;
+            var initialDpi = (pane.ContentControl as System.Windows.Forms.Control)?.DeviceDpi ?? 96;
+            pane.Width = PaneWidthFor(
+                CssToPixels(MinPaneCssWidth + OpenExtraCssWidth, initialDpi),
+                CssToPixels(DefaultFrameCssWidth, initialDpi));
 
             var entry = new PaneEntry
             {
                 Window = window,
+                WindowHandle = OfficeAiChat.Adapters.OfficeWindowIdentity.HandleOf(window),
                 Pane = pane,
                 Control = pane.ContentControl as TaskPaneControl ?? TaskPaneControl.LatestInstance
             };
             _panes.Add(entry);
+            OfficeScriptRunner.StartBackgroundWarmUp();
 
             if (entry.Control is not null && _application is not null)
             {
@@ -432,11 +574,17 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
                     try { _ribbonUi?.InvalidateControl("BtnToggleAiPane"); } catch { }
                 };
 
-                // Office task panes have no MinWidth: snap back if the user drags the pane narrower than the UI needs.
-                entry.Control.SizeChanged += (_, _) => EnforceMinimumWidth(entry);
+                // Office task panes have no MinWidth: debounce min-width enforcement until dragging settles
+                // so per-pixel SizeChanged events never stall the UI thread with synchronous COM Width writes.
+                entry.Control.SizeChanged += (_, _) => ScheduleMinimumWidthCheck(entry);
             }
 
             pane.Visible = visible;
+            if (visible)
+            {
+                EnsureOpenWidth(entry);
+            }
+
             return entry;
         }
         catch (Exception ex)
@@ -447,8 +595,74 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
     }
 
     /// <summary>
-    /// Renders the same badge as the chat header avatar (index.html .avatar-badge): a round pastel-blue
-    /// badge (#E2EDFF → #C6DBFF) with an ink outline (#454D7C) and an outlined 4-point sparkle (#4474DF).
+    /// Called whenever a pane is shown: Office may ignore a width set while the pane was hidden and uses its own
+    /// default instead. Once Office has laid the pane out, widen it to a little above the minimum if it is narrower.
+    /// A pane the user made wider is left as it is.
+    /// </summary>
+    private void EnsureOpenWidth(PaneEntry entry)
+    {
+        var control = entry.Control;
+        if (control is null || control.IsDisposed)
+        {
+            return;
+        }
+
+        var once = new System.Windows.Forms.Timer { Interval = 200 };
+        once.Tick += (_, _) =>
+        {
+            once.Stop();
+            once.Dispose();
+            entry.GuardRetries = 0;
+            EnforceMinimumWidth(entry, MinPaneCssWidth + OpenExtraCssWidth);
+        };
+        once.Start();
+    }
+
+    private void ScheduleMinimumWidthCheck(PaneEntry entry)
+    {
+        var control = entry.Control;
+        if (control is null || control.IsDisposed)
+        {
+            return;
+        }
+
+        if (control.Width >= MinPanePixels(control.DeviceDpi))
+        {
+            // A normal width: remember the frame for later corrections.
+            _ = FramePixelsOf(entry, control);
+            entry.GuardRetries = 0;
+            entry.ResizeGuardTimer?.Stop();
+            return;
+        }
+
+        if (entry.ResizeGuardTimer is null)
+        {
+            var timer = new System.Windows.Forms.Timer { Interval = 100 };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+
+                // Never resize while a mouse button is held: the user is still dragging the pane splitter, and
+                // changing Pane.Width inside Office's drag loop left Excel stuck in the drag (pane pinned to the
+                // right edge, cells not clickable until Esc). Wait for the release, then snap back to the minimum.
+                if ((System.Windows.Forms.Control.MouseButtons & (System.Windows.Forms.MouseButtons.Left | System.Windows.Forms.MouseButtons.Right)) != 0)
+                {
+                    timer.Start();
+                    return;
+                }
+
+                EnforceMinimumWidth(entry);
+            };
+            entry.ResizeGuardTimer = timer;
+        }
+
+        entry.ResizeGuardTimer.Stop();
+        entry.ResizeGuardTimer.Start();
+    }
+
+    /// <summary>
+    /// Renders the same badge as the task pane logo (.o-logo in theme.css): a rounded-square
+    /// lime badge (#C8F749) with a subtle dark border and the Sparkles icon (#0B0D0A).
     /// Used for the ribbon button and every "Ghim vào AI Chat" context-menu item.
     /// </summary>
     private static Bitmap RenderAiSparkleBadge(int size)
@@ -459,59 +673,79 @@ public sealed class Connect : IConnectCallbacks, IDTExtensibility2, IRibbonExten
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.Clear(Color.Transparent);
 
-        var ink = Color.FromArgb(0x45, 0x4D, 0x7C);       // --stroke-ink
-        var sparkleBlue = Color.FromArgb(0x44, 0x74, 0xDF); // --btn-blue-bottom
-        var borderWidth = size * 0.06f;
-        var inset = borderWidth / 2f + size * 0.03f;
-        var circle = new RectangleF(inset, inset, size - 2 * inset, size - 2 * inset);
+        var brandLime = Color.FromArgb(0xC8, 0xF7, 0x49);         // --brand
+        var onBrand = Color.FromArgb(0x0B, 0x0D, 0x0A);           // --on-brand
+        var subtleBorder = Color.FromArgb(36, 0x15, 0x18, 0x10);  // rgba(21, 24, 16, 0.14)
 
-        using (var bgBrush = new LinearGradientBrush(
-            circle,
-            Color.FromArgb(0xE2, 0xED, 0xFF),
-            Color.FromArgb(0xC6, 0xDB, 0xFF),
-            LinearGradientMode.Vertical))
+        var inset = size * 0.06f;
+        var rect = new RectangleF(inset, inset, size - 2 * inset, size - 2 * inset);
+        var radius = rect.Width * 0.28f;
+
+        using var badgePath = CreateRoundedRectPath(rect, radius);
+        using (var bgBrush = new SolidBrush(brandLime))
         {
-            g.FillEllipse(bgBrush, circle);
+            g.FillPath(bgBrush, badgePath);
         }
 
-        // Soft inner bottom shade, like the CSS inset box-shadow on the header badge.
-        using (var shadePath = new GraphicsPath())
+        using (var borderPen = new Pen(subtleBorder, Math.Max(1f, size * 0.025f)))
         {
-            shadePath.AddEllipse(circle);
-            using var clip = new Region(shadePath);
-            g.SetClip(clip, CombineMode.Replace);
-            using var shadeBrush = new SolidBrush(Color.FromArgb(36, ink));
-            var shadeOffset = size * 0.05f;
-            using var shadeHole = new GraphicsPath();
-            shadeHole.AddEllipse(circle.X, circle.Y - shadeOffset, circle.Width, circle.Height);
-            using var shadeRegion = new Region(shadePath);
-            shadeRegion.Exclude(shadeHole);
-            g.FillRegion(shadeBrush, shadeRegion);
-            g.ResetClip();
+            g.DrawPath(borderPen, badgePath);
         }
 
-        using (var borderPen = new Pen(ink, borderWidth))
-        {
-            g.DrawEllipse(borderPen, circle);
-        }
-
-        // Same path as the header SVG: M12 3 l1.9 5.8 L20 11 l-6.1 2.2 L12 19 l-1.9-5.8 L4 11 l6.1-2.2 Z (viewBox 24).
-        var iconBox = size * 0.58f;
-        var origin = new PointF((size - iconBox) / 2f, (size - iconBox) / 2f);
+        // Sparkles icon in a 24x24 virtual box centered inside the badge.
+        var iconBox = rect.Width * 0.62f;
+        var origin = new PointF(rect.X + (rect.Width - iconBox) / 2f, rect.Y + (rect.Height - iconBox) / 2f);
         var unit = iconBox / 24f;
         PointF P(float x, float y) => new(origin.X + x * unit, origin.Y + y * unit);
+
+        using var iconPen = new Pen(onBrand, 2.0f * unit)
+        {
+            LineJoin = LineJoin.Round,
+            StartCap = LineCap.Round,
+            EndCap = LineCap.Round
+        };
+
+        // Main 4-point curved sparkle centered at (10.5, 13) with radius 7.5.
+        const float cx = 10.5f;
+        const float cy = 13.0f;
+        const float r = 7.5f;
+        const float pinch = 1.6f;
+
         using (var sparkle = new GraphicsPath())
         {
-            sparkle.AddPolygon(new[]
-            {
-                P(12f, 3f), P(13.9f, 8.8f), P(20f, 11f), P(13.9f, 13.2f),
-                P(12f, 19f), P(10.1f, 13.2f), P(4f, 11f), P(10.1f, 8.8f)
-            });
-            using var sparklePen = new Pen(sparkleBlue, 2.2f * unit) { LineJoin = LineJoin.Round };
-            g.DrawPath(sparklePen, sparkle);
+            sparkle.AddBezier(P(cx, cy - r), P(cx, cy - pinch), P(cx + pinch, cy), P(cx + r, cy));
+            sparkle.AddBezier(P(cx + r, cy), P(cx + pinch, cy), P(cx, cy + pinch), P(cx, cy + r));
+            sparkle.AddBezier(P(cx, cy + r), P(cx, cy + pinch), P(cx - pinch, cy), P(cx - r, cy));
+            sparkle.AddBezier(P(cx - r, cy), P(cx - pinch, cy), P(cx, cy - pinch), P(cx, cy - r));
+            sparkle.CloseFigure();
+            g.DrawPath(iconPen, sparkle);
+        }
+
+        // Top-right small '+' sparkle.
+        g.DrawLine(iconPen, P(18.5f, 3.5f), P(18.5f, 7.5f));
+        g.DrawLine(iconPen, P(16.5f, 5.5f), P(20.5f, 5.5f));
+
+        // Bottom-left small accent dot.
+        using (var dotBrush = new SolidBrush(onBrand))
+        {
+            var dotR = 1.15f * unit;
+            var dotCenter = P(4.5f, 19.5f);
+            g.FillEllipse(dotBrush, dotCenter.X - dotR, dotCenter.Y - dotR, dotR * 2f, dotR * 2f);
         }
 
         return bmp;
+    }
+
+    private static GraphicsPath CreateRoundedRectPath(RectangleF rect, float radius)
+    {
+        var path = new GraphicsPath();
+        var d = radius * 2f;
+        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     [StructLayout(LayoutKind.Sequential)]

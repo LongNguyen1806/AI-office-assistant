@@ -7,6 +7,7 @@ using Moq;
 using OfficeAiChat.Core.Abstractions;
 using OfficeAiChat.Core.Acp;
 using OfficeAiChat.Core.Mcp;
+using OfficeAiChat.Core.Tools;
 using Xunit;
 
 namespace OfficeAiChat.Core.Tests;
@@ -94,6 +95,82 @@ public sealed class McpHttpServerTests : IAsyncLifetime
         using var resp = await _http.SendAsync(req);
         Assert.Equal(HttpStatusCode.MethodNotAllowed, resp.StatusCode);
     }
+
+    /// <summary>
+    /// agy probes OAuth discovery without the token, then reuses the SAME keep-alive connection for tools/list. The
+    /// server used to answer 401 and silently close the connection: the tools/list sent into it was lost and agy never
+    /// had the office_* tools (8 of 12 new sessions in a probe with the real agy). Now: 404 and the connection stays.
+    /// </summary>
+    [Fact]
+    public async Task OAuthDiscoveryWithoutToken_Is404_AndTheConnectionStaysUsableForToolsList()
+    {
+        var port = new Uri(_server.Url).Port;
+        using var client = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+
+        async Task<string> Send(string request)
+        {
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(request));
+            var buffer = new byte[16384];
+            var text = new StringBuilder();
+            do
+            {
+                var read = await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                if (read == 0) break;
+                text.Append(Encoding.UTF8.GetString(buffer, 0, read));
+            }
+            while (!IsComplete(text.ToString()));
+            return text.ToString();
+        }
+
+        static bool IsComplete(string response)
+        {
+            var end = response.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (end < 0) return false;
+            var m = System.Text.RegularExpressions.Regex.Match(response, @"Content-Length: (\d+)");
+            return m.Success && response.Length - end - 4 >= int.Parse(m.Groups[1].Value);
+        }
+
+        var first = await Send("GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 404", first);
+        Assert.DoesNotContain("Connection: close", first);
+
+        var second = await Send("GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 404", second);
+
+        var before = _server.ToolsListCount;
+        const string body = """{"jsonrpc":"2.0","id":7,"method":"tools/list"}""";
+        var list = await Send($"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {_server.Token}\r\nContent-Type: application/json\r\nContent-Length: {Encoding.UTF8.GetByteCount(body)}\r\n\r\n{body}");
+        Assert.StartsWith("HTTP/1.1 200", list);
+        Assert.Contains("\"echo\"", list);
+        Assert.True(await _server.WaitForToolsListAsync(before, TimeSpan.FromSeconds(1), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task UnauthenticatedPostWithBody_Is401_AndTellsTheClientTheConnectionCloses()
+    {
+        var port = new Uri(_server.Url).Port;
+        using var client = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+        const string body = """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes($"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+        var buffer = new byte[4096];
+        var read = await stream.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var response = Encoding.ASCII.GetString(buffer, 0, read);
+
+        Assert.StartsWith("HTTP/1.1 401", response);
+        Assert.Contains("Connection: close", response);
+    }
+
+    [Fact]
+    public async Task WaitForToolsList_TimesOutWhenNobodyFetches()
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(await _server.WaitForToolsListAsync(_server.ToolsListCount, TimeSpan.FromMilliseconds(200), CancellationToken.None));
+        Assert.InRange(sw.ElapsedMilliseconds, 150, 3000);
+    }
 }
 
 public sealed class OfficeMcpToolsTests
@@ -110,10 +187,13 @@ public sealed class OfficeMcpToolsTests
     private static McpTool Tool(OfficeMcpTools tools, string name) => tools.Tools.Single(t => t.Name == name);
 
     [Fact]
-    public void OffersTheFourOfficeTools()
+    public void OffersTheOfficeAndFileTools()
     {
         var tools = new OfficeMcpTools(_adapter.Object);
-        Assert.Equal(["office_read_document", "office_query", "office_run_script", "office_edit_text"], tools.Tools.Select(t => t.Name));
+        Assert.Equal(
+            ["office_read_document", "office_query", "office_run_script", "office_edit_text", "office_inspect_visual",
+             "office_fs_list", "office_fs_read", "office_fs_write", "office_fs_move", "office_fs_delete"],
+            tools.Tools.Select(t => t.Name));
     }
 
     [Fact]
@@ -180,6 +260,63 @@ public sealed class OfficeMcpToolsTests
         Assert.True(replace.IsError);
         Assert.False(insert.IsError);
         Assert.Equal(1, tools.EndTurn().EditCount);
+    }
+
+    [Fact]
+    public void AllToolSchemas_DeclareItemsForEveryArrayProperty()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "OfficeAiChatSchemaTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new OfficeToolLibraryStore(tempDir);
+            var sessionStore = new Mock<ISessionStore>();
+            var tools = new OfficeMcpTools(
+                _adapter.Object,
+                toolLibrary: store,
+                sessionStore: sessionStore.Object,
+                activeSessionIdProvider: () => "sess-1");
+
+            Assert.Equal(16, tools.Tools.Count); // 5 Office + 5 file + 4 library + 2 session notes
+
+            static void AssertArraysHaveItems(string path, JsonNode? node)
+            {
+                if (node is not JsonObject obj) return;
+
+                if (obj["type"]?.GetValue<string>() == "array")
+                {
+                    Assert.True(obj["items"] is JsonObject, $"Array schema at '{path}' is missing 'items' object.");
+                    var itemObj = obj["items"]!.AsObject();
+                    Assert.NotNull(itemObj["type"]);
+                    AssertArraysHaveItems(path + ".items", itemObj);
+                }
+
+                if (obj["properties"] is JsonObject props)
+                {
+                    foreach (var kv in props)
+                    {
+                        AssertArraysHaveItems($"{path}.{kv.Key}", kv.Value);
+                    }
+                }
+            }
+
+            foreach (var tool in tools.Tools)
+            {
+                AssertArraysHaveItems(tool.Name, tool.InputSchema);
+            }
+
+            var saveTool = Tool(tools, "office_save_reusable_tool");
+            var props = saveTool.InputSchema["properties"]!.AsObject();
+            Assert.Equal("string", props["tags"]!["items"]!["type"]!.GetValue<string>());
+            Assert.Equal("object", props["parameters_schema"]!["items"]!["type"]!.GetValue<string>());
+            Assert.NotNull(props["parameters_schema"]!["items"]!["properties"]!["name"]);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 }
 
@@ -284,7 +421,7 @@ public sealed class AgyAcpRunnerTests
             Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 900, ["method"] = "session/request_permission", ["params"] = new JsonObject
             {
                 ["sessionId"] = sid,
-                ["toolCall"] = new JsonObject { ["toolCallId"] = "t1" },
+                ["toolCall"] = new JsonObject { ["toolCallId"] = "t1", ["kind"] = "other", ["name"] = "mcp_office_office_run_script", ["title"] = "Run mcp_office_office_run_script" },
                 ["options"] = new JsonArray(
                     new JsonObject { ["optionId"] = "no", ["name"] = "Reject", ["kind"] = "reject_once" },
                     new JsonObject { ["optionId"] = "yes", ["name"] = "Allow", ["kind"] = "allow_once" })
@@ -353,6 +490,20 @@ public sealed class AgyAcpRunnerTests
         Assert.Equal(1, agent.Methods.Count(m => m == "initialize"));
         Assert.Equal(1, agent.Methods.Count(m => m == "session/new"));
         Assert.Equal(2, agent.Methods.Count(m => m == "session/prompt"));
+    }
+
+    [Fact]
+    public async Task RequestWithoutConversationId_StartsANewConversation_EvenWhenOneIsOpen()
+    {
+        var agent = new FakeAgent();
+        await using var runner = new AgyAcpRunner((_, _, _, _) => agent.Transport());
+
+        await runner.RunTurnAsync(Request(), null, CancellationToken.None);
+        var second = await runner.RunTurnAsync(Request(), null, CancellationToken.None);
+
+        Assert.True(second.StartedNewSession);
+        Assert.Equal(1, runner.ProcessStarts);
+        Assert.Equal(2, agent.Methods.Count(m => m == "session/new"));
     }
 
     [Fact]
