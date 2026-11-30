@@ -232,7 +232,9 @@ public sealed class RegressionFromRealOfficeTests : IDisposable
         Assert.Contains("script HOÀN CHỈNH", script);
         Assert.Contains("thử từng mảnh code", query);
         Assert.Equal(expectXl, script.Contains("xl.WriteValues(", StringComparison.Ordinal));
-        Assert.Equal(expectXl, query.Contains("xl.GetOrCreateSheet(", StringComparison.Ordinal));
+        Assert.Equal(expectXl, query.Contains("xl.ReadValues(", StringComparison.Ordinal));
+        Assert.Contains("office_run_script", query); // points to the full helper list instead of repeating it
+        Assert.DoesNotContain("xl.WriteValues(", query);
     }
 
     [Fact]
@@ -297,7 +299,7 @@ public sealed class AgyEnvironmentTests
     }
 
     [Theory]
-    [InlineData("src/OfficeAiChat.Core/Agy/AgyCliClient.cs", 2)]
+    [InlineData("src/OfficeAiChat.Core/Agy/AgyCliClient.cs", 3)] // prompt, probe, print command (/quota, /credits)
     [InlineData("src/OfficeAiChat.Core/Acp/AgyAcpRunner.cs", 1)]
     public void EveryAgyProcessStart_AppliesTheAddInEnvironment(string relativePath, int expectedStarts)
     {

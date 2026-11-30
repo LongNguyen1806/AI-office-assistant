@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="OfficeAiChat.Core.Tests" />
+    <InternalsVisibleTo Include="OfficeAiChat.Adapters" />
   </ItemGroup>
 
 </Project>

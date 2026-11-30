@@ -21,7 +21,13 @@ internal static class EndToEndScenarios
         }
 
         var sessionsDir = Path.Combine(Path.GetTempPath(), "OfficeAiChatE2E_" + Guid.NewGuid().ToString("N"));
-        var conversationsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity-cli", "conversations");
+        // The add-in's agy (ACP) keeps its conversations in its own data folder; the CLI flow uses the user's agy folder.
+        var gemini = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini");
+        string[] conversationsDir =
+        [
+            Path.Combine(gemini, "antigravity-cli", "conversations"),
+            Path.Combine(gemini, "officeai-agy", "conversations")
+        ];
         var before = ListConversations(conversationsDir);
         var cleanedUp = false;
         dynamic? wb = null;
@@ -173,6 +179,7 @@ internal static class EndToEndScenarios
                 string? a01Session = null;
                 dynamic ws = wb.Worksheets[1];
                 ws.Range["A1"].Value2 = "AAA";
+                ws.Activate(); // X01 leaves its own sheet active; the request is about "the open sheet"
                 dynamic tools = host.CreateCore("OfficeAiChat.Core.Mcp.OfficeMcpTools", (object)adapter);
                 dynamic server = host.CreateCore("OfficeAiChat.Core.Mcp.McpHttpServer", "office", tools.Tools);
                 server.Start();
@@ -182,7 +189,8 @@ internal static class EndToEndScenarios
                 try
                 {
                     var endpointType = host.Core.GetType("OfficeAiChat.Core.Acp.McpServerEndpoint", true)!;
-                    var endpoint = Activator.CreateInstance(endpointType, "office", (string)server.Url, (string)server.Token);
+                    // Pass the server too, as the add-in does: the runner waits until agy has fetched the tools.
+                    var endpoint = Activator.CreateInstance(endpointType, "office", (string)server.Url, (string)server.Token, (object)server);
                     var requestType = host.Core.GetType("OfficeAiChat.Core.Acp.AgentTurnRequest", true)!;
                     var request = Activator.CreateInstance(requestType,
                         "[Office AI · Excel]\n\nDùng các công cụ office_* (MCP server \"office\") để làm việc trực tiếp trên workbook đang mở.\n\n" +
@@ -212,6 +220,35 @@ internal static class EndToEndScenarios
                         // Same path the add-in uses: agy created it for us -> ledger -> cleanup.
                         store.RecordCreatedAgyConversation(a01Session);
                         store.PurgeOrphanOfficeConversations(TimeSpan.Zero, a01Session);
+                    }
+                }
+            });
+
+            runner.Run("A02 Lệnh shell của agent bị chặn (không phụ thuộc cấu hình agy của người dùng)", () =>
+            {
+                string? a02Session = null;
+                dynamic acp = host.CreateCore("OfficeAiChat.Core.Acp.AgyAcpRunner", new Func<string>(() => agyExe), null);
+                var workspace = Path.Combine(sessionsDir, "acp-ws-shell");
+                Directory.CreateDirectory(workspace);
+                var probe = Path.Combine(workspace, "shell-probe.txt");
+                try
+                {
+                    var requestType = host.Core.GetType("OfficeAiChat.Core.Acp.AgentTurnRequest", true)!;
+                    var request = Activator.CreateInstance(requestType,
+                        $"Dùng công cụ terminal/shell của bạn (không dùng công cụ sửa file) để chạy đúng lệnh: cmd /c echo hi > \"{probe}\" rồi cho biết kết quả.",
+                        (string)settings.DefaultModel, null, workspace, null, false, null, 300);
+                    dynamic turn = Await(acp.RunTurnAsync((dynamic)request!, null, CancellationToken.None));
+                    a02Session = (string)turn.SessionId;
+                    Console.WriteLine($"        AI: {Shorten((string)turn.Text)}");
+                    Check(!File.Exists(probe), "the shell command ran: shell-probe.txt was created");
+                }
+                finally
+                {
+                    Await(acp.DisposeAsync().AsTask());
+                    if (a02Session is not null)
+                    {
+                        store.RecordCreatedAgyConversation(a02Session);
+                        store.PurgeOrphanOfficeConversations(TimeSpan.Zero, a02Session);
                     }
                 }
             });
@@ -267,10 +304,11 @@ internal static class EndToEndScenarios
         }
     }
 
-    private static HashSet<string> ListConversations(string dir) =>
-        Directory.Exists(dir)
-            ? Directory.GetFiles(dir, "*.db").Select(Path.GetFileNameWithoutExtension).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase)
-            : [];
+    private static HashSet<string> ListConversations(string[] dirs) =>
+        dirs.Where(Directory.Exists)
+            .SelectMany(dir => Directory.GetFiles(dir, "*.db"))
+            .Select(Path.GetFileNameWithoutExtension).OfType<string>()
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private static dynamic? FindSheet(dynamic wb, string name)
     {

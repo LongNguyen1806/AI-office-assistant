@@ -25,10 +25,70 @@ internal static class Program
         _ = ui.Handle; // the adapters marshal COM calls onto this control's thread
         var runner = new ScenarioRunner();
 
+        var makeCorpus = args.FirstOrDefault(a => a.StartsWith("--make-corpus", StringComparison.Ordinal));
+        if (makeCorpus is not null)
+        {
+            var dir = makeCorpus.Contains('=') ? Path.GetFullPath(makeCorpus[(makeCorpus.IndexOf('=') + 1)..]) : CorpusBuilder.DefaultDirectory(addInDir);
+            Console.WriteLine($"\n--- Building the performance corpus in {dir} ---");
+            CorpusBuilder.Build(dir);
+            return 0;
+        }
+
+        var perf = args.FirstOrDefault(a => a == "--perf" || a.StartsWith("--perf=", StringComparison.Ordinal));
+        if (perf is not null)
+        {
+            var target = perf.Contains('=') ? Path.GetFullPath(perf[7..]) : CorpusBuilder.DefaultDirectory(addInDir);
+            Console.WriteLine($"\n--- Word performance: {target} ---");
+            PerfScenarios.Run(host, ui, runner, target, args);
+            runner.PrintSummary();
+            return runner.Failed == 0 ? 0 : 1;
+        }
+
+        // --speed: built-in helpers that used to work cell by cell — right result within a time budget.
+        if (args.Contains("--speed"))
+        {
+            if (Want("excel")) { Console.WriteLine("\n--- Excel speed ---"); SpeedScenarios.RunExcel(host, ui, runner); }
+            if (Want("word")) { Console.WriteLine("\n--- Word speed ---"); SpeedScenarios.RunWord(host, ui, runner); }
+            if (Want("powerpoint")) { Console.WriteLine("\n--- PowerPoint speed ---"); SpeedScenarios.RunPowerPoint(host, ui, runner); }
+            runner.PrintSummary();
+            return runner.Failed == 0 ? 0 : 1;
+        }
+
+        // --toolkit: the full xl/wd/ppt helper suites (every public method, many cases each) instead of the app scenarios.
+        if (args.Contains("--toolkit"))
+        {
+            if (Want("excel"))
+            {
+                Console.WriteLine("\n--- Excel toolkit (xl.*) ---");
+                ToolkitExcelScenarios.Run(host, ui, runner);
+            }
+
+            if (Want("word"))
+            {
+                Console.WriteLine("\n--- Word toolkit (wd.*) ---");
+                ToolkitWordScenarios.Run(host, ui, runner);
+            }
+
+            if (Want("powerpoint"))
+            {
+                Console.WriteLine("\n--- PowerPoint toolkit (ppt.*) ---");
+                ToolkitPowerPointScenarios.Run(host, ui, runner);
+            }
+
+            runner.PrintSummary();
+            return runner.Failed == 0 ? 0 : 1;
+        }
+
         if (Want("excel"))
         {
             Console.WriteLine("\n--- Excel ---");
             ExcelScenarios.Run(host, ui, runner);
+        }
+
+        if (Want("original"))
+        {
+            Console.WriteLine("\n--- Excel: duyệt sửa dữ liệu gốc ---");
+            OriginalDataScenarios.RunExcel(host, ui, runner);
         }
 
         if (Want("word"))

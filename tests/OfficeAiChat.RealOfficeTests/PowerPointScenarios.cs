@@ -24,6 +24,23 @@ internal static class PowerPointScenarios
             slide.Shapes[2].TextFrame.TextRange.Text = "Nội dung cần sửa";
             dynamic adapter = host.CreateAdapter(app, ui);
 
+            runner.Run("P00 Một cửa sổ = một khung chat: cùng cửa sổ là một; bài trình chiếu khác là cửa sổ khác", () =>
+            {
+                object a = app.ActiveWindow, b = app.ActiveWindow, c = pres.Windows[1];
+                Check(host.IsSameWindow(a, b) && host.IsSameWindow(a, c), "same PowerPoint window not recognised");
+                dynamic other = app.Presentations.Add(-1);
+                try
+                {
+                    Check(!host.IsSameWindow(c, (object)other.Windows[1]), "two presentations taken for one window");
+                }
+                finally
+                {
+                    other.Saved = -1;
+                    other.Close();
+                    pres.Windows[1].Activate();
+                }
+            });
+
             runner.Run("P01 Đọc ngữ cảnh bài trình chiếu", () =>
             {
                 string ctx = Await(adapter.GetDocumentContextAsync(null));
@@ -96,6 +113,26 @@ internal static class PowerPointScenarios
                 Rejected(Await(adapter.ExecuteOfficeScriptAsync(
                     "doc.Slides.Add(2, 12); throw new Exception(\"loi co y\");", null)), "failing script");
                 Check((int)pres.Slides.Count == 1, $"slides = {pres.Slides.Count}");
+            });
+
+            // ---- Toolkit audit regressions (each was a confirmed bug) ----
+            runner.Run("P08 ppt.InspectSlideLayout báo chữ tràn khung", () =>
+            {
+                var output = Ok(Await(adapter.ExecuteOfficeScriptAsync(
+                    "dynamic s = ppt.AddSlide(null, 12);" +
+                    "dynamic tb = ppt.AddTextBox(s, 50, 50, 200, 40, string.Join(\" \", Enumerable.Repeat(\"Noi dung rat dai can kiem tra tran khung.\", 12)), null, 20);" +
+                    "tb.TextFrame.AutoSize = 0; tb.Height = 40;" +
+                    "Print(ppt.InspectSlideLayout(s));", null)), "script");
+                Check(output.Contains("TEXT_OVERFLOW") && output.Contains("TEXT_OFF_SLIDE"), $"overflow not reported: {output}");
+                while ((int)pres.Slides.Count > 1) pres.Slides[(int)pres.Slides.Count].Delete();
+            });
+
+            runner.Run("P09 ppt.AddSlide giữ tiêu đề khi dùng layout mặc định", () =>
+            {
+                Ok(Await(adapter.ExecuteOfficeScriptAsync("ppt.AddSlide(null, 12, \"Tieu de slide moi\");", null)), "script");
+                dynamic s = pres.Slides[(int)pres.Slides.Count];
+                Check((int)s.Shapes.HasTitle != 0 && (string)s.Shapes.Title.TextFrame.TextRange.Text == "Tieu de slide moi", "title dropped");
+                while ((int)pres.Slides.Count > 1) pres.Slides[(int)pres.Slides.Count].Delete();
             });
         }
         finally

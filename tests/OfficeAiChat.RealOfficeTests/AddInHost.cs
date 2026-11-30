@@ -42,10 +42,56 @@ internal sealed class AddInHost
         return factory.GetMethod("Create")!.Invoke(null, [officeApp, ui, boundWindow])!;
     }
 
+    /// <summary>The add-in's own window matching (one chat pane per document window), as Connect uses it.</summary>
+    public bool IsSameWindow(object? a, object? b)
+    {
+        var type = Adapters.GetType("OfficeAiChat.Adapters.OfficeWindowIdentity", throwOnError: true)!;
+        var method = type.GetMethod("IsSameWindow", [typeof(object), typeof(object)])!;
+        return (bool)method.Invoke(null, [a, b])!;
+    }
+
+    public long WindowHandle(object? window)
+    {
+        var type = Adapters.GetType("OfficeAiChat.Adapters.OfficeWindowIdentity", throwOnError: true)!;
+        return (long)type.GetMethod("HandleOf")!.Invoke(null, [window])!;
+    }
+
+    /// <summary>The finding the add-in's ActiveContentGate is waiting on (what the chat would ask the user), or null.</summary>
+    public object? GateTakePending()
+    {
+        var gate = Core.GetType("OfficeAiChat.Core.Scripting.ActiveContentGate", throwOnError: true)!;
+        return gate.GetMethod("TakePending")!.Invoke(null, null);
+    }
+
+    /// <summary>The user's answer to a finding ("Allow" / "AsText"), valid until the returned scope is disposed.</summary>
+    public IDisposable GateGrant(object finding, string decision)
+    {
+        var gate = Core.GetType("OfficeAiChat.Core.Scripting.ActiveContentGate", throwOnError: true)!;
+        var decisionType = Core.GetType("OfficeAiChat.Core.Scripting.ActiveContentDecision", throwOnError: true)!;
+        return (IDisposable)gate.GetMethod("Grant")!.Invoke(null, [finding, Enum.Parse(decisionType, decision)])!;
+    }
+
+    private Type OriginalGate => Core.GetType("OfficeAiChat.Core.Scripting.OriginalDataGate", throwOnError: true)!;
+
+    /// <summary>What the chat would ask the user before the AI changes original data, or null.</summary>
+    public object? OriginalTakePending() => OriginalGate.GetMethod("TakePending")!.Invoke(null, null);
+
+    public void OriginalClearPending() => OriginalGate.GetMethod("ClearPending")!.Invoke(null, null);
+
+    /// <summary>The user approved: original data may be changed until the scope is disposed.</summary>
+    public IDisposable OriginalGrant() => (IDisposable)OriginalGate.GetMethod("Grant")!.Invoke(null, null)!;
+
     public object CreateCore(string typeName, params object?[] args)
     {
         var type = Core.GetType(typeName, throwOnError: true)!;
-        return Activator.CreateInstance(type, args)!;
+        // OptionalParamBinding: callers pass only the leading arguments; optional constructor parameters get defaults.
+        return Activator.CreateInstance(
+            type,
+            System.Reflection.BindingFlags.CreateInstance | System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.OptionalParamBinding,
+            binder: null,
+            args,
+            culture: null)!;
     }
 
     private sealed class IsolatedContext : AssemblyLoadContext
