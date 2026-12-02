@@ -11,6 +11,40 @@ public enum OfficeAppType
 }
 
 /// <summary>
+/// Normalized image payload sent to multimodal models or returned from visual inspection tools.
+/// </summary>
+public sealed record OfficeImagePayload(
+    string Id,
+    string MimeType,
+    string Base64Data,
+    string Label,
+    int Width = 0,
+    int Height = 0,
+    string? SourceKind = null);
+
+/// <summary>
+/// Lightweight metadata describing an image, chart, SmartArt, shape, page, or slide in the active document.
+/// </summary>
+public sealed record VisualItemDescriptor(
+    string Id,
+    string Kind,
+    string Label,
+    string Location,
+    int WidthPx = 0,
+    int HeightPx = 0,
+    string? AltText = null);
+
+/// <summary>
+/// Lightweight image attachment summary persisted in chat history (without raw multi-MB base64 payloads).
+/// </summary>
+public sealed record ChatImageAttachmentSummary(
+    string Label,
+    string MimeType,
+    string? ThumbnailDataUrl = null,
+    int Width = 0,
+    int Height = 0);
+
+/// <summary>
 /// Represents an explicitly pinned selection from the active Office document.
 /// </summary>
 public sealed record PinnedSelection(
@@ -20,7 +54,8 @@ public sealed record PinnedSelection(
     string LocationLabel,
     int WordCount,
     string? FormatSummary = null,
-    string? StructuredContent = null);
+    string? StructuredContent = null,
+    IReadOnlyList<OfficeImagePayload>? Images = null);
 
 /// <summary>
 /// Parsed response splitting chat explanation from an optional direct Office edit, COM script, or read-only query.
@@ -38,7 +73,14 @@ public sealed record ParsedOfficeEdit(
 public sealed record ScriptExecutionResult(
     bool Success,
     string? ErrorMessage = null,
-    string? Output = null);
+    string? Output = null)
+{
+    /// <summary>
+    /// Mouse clicks / key presses the user made in the Office window while the script was writing; they were
+    /// dropped instead of being replayed into the changed document afterwards.
+    /// </summary>
+    public int DiscardedUserInput { get; init; }
+}
 
 /// <summary>
 /// Result of sending a message, including whether an edit was automatically applied to Office.
@@ -56,7 +98,8 @@ public sealed record ChatMessage(
     string Role,
     string Content,
     DateTimeOffset Timestamp,
-    string? PinnedSnippet = null);
+    string? PinnedSnippet = null,
+    IReadOnlyList<ChatImageAttachmentSummary>? Images = null);
 
 /// <summary>
 /// Represents a persisted chat session tied to a document path.
@@ -132,6 +175,16 @@ public interface IOfficeAdapter
 
     /// <summary>Linked folder/file of the chat, readable by scripts through ReadLinkedFile/ListLinkedFiles.</summary>
     string? LinkedFolder { get; set; }
+
+    /// <summary>The sandbox OUTPUT_DIR of this turn, readable by scripts through ReadSandboxFile/ReadSandboxTable.</summary>
+    string? SandboxOutputFolder { get => null; set { } }
+
+    /// <summary>
+    /// A new chat session starts: data the AI created in the previous session counts as the document's original
+    /// data again (changing it needs the user's approval).
+    /// </summary>
+    void ResetSessionOwnership() { }
+
     string GetActiveDocumentPath();
     Task<string> GetDocumentContextAsync(string? activePinId = null);
     Task<PinnedSelection?> CaptureCurrentSelectionAsync();
@@ -142,6 +195,24 @@ public interface IOfficeAdapter
     Task<bool> UndoLastActionAsync();
     Task<ScriptExecutionResult> ExecuteOfficeScriptAsync(string csharpCode, string? pinId = null);
     Task<ScriptExecutionResult> ExecuteOfficeQueryAsync(string csharpCode, string? pinId = null);
+
+    Task<ScriptExecutionResult> ExecuteOfficeScriptAsync(
+        string csharpCode,
+        string? pinId,
+        IReadOnlyDictionary<string, object?>? args) =>
+        ExecuteOfficeScriptAsync(csharpCode, pinId);
+
+    Task<ScriptExecutionResult> ExecuteOfficeQueryAsync(
+        string csharpCode,
+        string? pinId,
+        IReadOnlyDictionary<string, object?>? args) =>
+        ExecuteOfficeQueryAsync(csharpCode, pinId);
+
+    Task<IReadOnlyList<VisualItemDescriptor>> ListVisualsAsync() =>
+        Task.FromResult<IReadOnlyList<VisualItemDescriptor>>([]);
+
+    Task<OfficeImagePayload?> ExtractVisualImageAsync(string visualId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<OfficeImagePayload?>(null);
 }
 
 /// <summary>
@@ -164,4 +235,12 @@ public interface ISessionStore
     /// cleaned up without re-checking their content signature.
     /// </summary>
     void RecordCreatedAgyConversation(string agyConversationId) { }
+
+    string ReadSessionNotes(string sessionId) => string.Empty;
+    string WriteSessionNotes(string sessionId, string content, string? section = null) => content ?? string.Empty;
+
+    /// <summary>Section write that can append instead of replace (see SessionManager).</summary>
+    string WriteSessionNotes(string sessionId, string content, string? section, bool replaceSection) =>
+        WriteSessionNotes(sessionId, content, section);
+    bool HasSessionNotes(string sessionId) => !string.IsNullOrWhiteSpace(ReadSessionNotes(sessionId));
 }
