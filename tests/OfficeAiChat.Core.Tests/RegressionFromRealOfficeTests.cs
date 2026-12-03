@@ -310,7 +310,10 @@ public sealed class AgyEnvironmentTests
         }
 
         Assert.NotNull(dir);
-        var code = File.ReadAllText(Path.Combine(dir!.FullName, relativePath));
+        // The class can be split into partial files (AgyCliClient.cs + AgyCliClient.*.cs): read them all.
+        var path = Path.Combine(dir!.FullName, relativePath);
+        var partials = Directory.GetFiles(Path.GetDirectoryName(path)!, Path.GetFileNameWithoutExtension(path) + ".*.cs");
+        var code = string.Concat(new[] { path }.Concat(partials).Select(File.ReadAllText));
         var starts = System.Text.RegularExpressions.Regex.Matches(code, @"new ProcessStartInfo\b").Count;
         var applied = System.Text.RegularExpressions.Regex.Matches(code, @"ApplyAddInEnvironment\(psi\)").Count;
 
