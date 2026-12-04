@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Hosts;
 using OfficeAiChat.Core.Skills;
 
 namespace OfficeAiChat.Core.Prompts;
@@ -120,19 +121,9 @@ public static partial class PromptBuilder
     }
 
     /// <summary>Folder name of the app's agy workspace (holds its GEMINI.md).</summary>
-    public static string RulesProfile(OfficeAppType appType) => appType switch
-    {
-        OfficeAppType.Excel => "excel",
-        OfficeAppType.PowerPoint => "powerpoint",
-        _ => "word"
-    };
+    public static string RulesProfile(OfficeAppType appType) => OfficeHosts.Get(appType).Key;
 
-    private static string AppDisplayName(OfficeAppType appType) => appType switch
-    {
-        OfficeAppType.Excel => "Excel",
-        OfficeAppType.PowerPoint => "PowerPoint",
-        _ => "Word"
-    };
+    private static string AppDisplayName(OfficeAppType appType) => OfficeHosts.Get(appType).DisplayName;
 
     private const string LinkedFileReadingRules =
         "Quy tắc đọc file liên kết: dùng view_file / office_fs_read, hoặc office_run_python (sandbox) để đọc, trích xuất, xử lý nội dung file (.docx, .xlsx, .pdf, ảnh .png/.jpg...). " +
@@ -149,19 +140,6 @@ public static partial class PromptBuilder
         sb.AppendLine("- ẢNH: ở bất kỳ đâu trên máy (ảnh bạn tự tạo, sandbox, thư mục nào) → AddPicture(đường dẫn đầy đủ), không cần chép; ảnh trên mạng → office_run_python tải về OUTPUT_DIR rồi AddPicture(SandboxFilePath(\"tên\")); giữ file ảnh → office_fs_write(path, from_path=...).");
         sb.AppendLine("- KIỂU COM: mọi đối tượng từ app/doc/selection/targetRange là `dynamic` (sai thuộc tính/kiểu sẽ dừng và khôi phục). Dùng `ComInt(x)`, `ComBool(x)`, `ComDouble(x)`, `ComStr(x)` khi đọc/tính/so sánh hoặc trước khi đưa vào LINQ/string.Join/Math; gán đúng kiểu theo bảng dưới. Không gọi get_Xxx()/set_Xxx(), dùng thuộc tính trực tiếp.");
 
-        switch (appType)
-        {
-            case OfficeAppType.Excel:
-                AppendExcelComRules(sb);
-                break;
-
-            case OfficeAppType.PowerPoint:
-                AppendPowerPointComRules(sb);
-                break;
-
-            default:
-                AppendWordComRules(sb);
-                break;
-        }
+        OfficeHosts.Get(appType).AppendComRules(sb);
     }
 }

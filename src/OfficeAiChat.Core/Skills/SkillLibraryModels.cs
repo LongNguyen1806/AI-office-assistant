@@ -1,4 +1,5 @@
 using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Hosts;
 
 namespace OfficeAiChat.Core.Skills;
 
@@ -10,21 +11,20 @@ public static class SkillScope
     public const string PowerPoint = "powerpoint";
     public const string Shared = "shared";
 
-    public static string FromAppType(OfficeAppType appType) => appType switch
-    {
-        OfficeAppType.Excel => Excel,
-        OfficeAppType.PowerPoint => PowerPoint,
-        _ => Word
-    };
+    public static string FromAppType(OfficeAppType appType) => OfficeHosts.Get(appType).Key;
 
-    public static string Normalize(string? scope) => (scope ?? string.Empty).Trim().ToLowerInvariant() switch
+    /// <summary>The scope of the host named by key or alias ("xlsx" → excel), Shared, or the default host's.</summary>
+    public static string Normalize(string? scope)
     {
-        "word" or "docx" => Word,
-        "excel" or "xlsx" => Excel,
-        "powerpoint" or "ppt" or "pptx" => PowerPoint,
-        "shared" or "all" or "common" => Shared,
-        _ => Word
-    };
+        var name = (scope ?? string.Empty).Trim().ToLowerInvariant();
+        if (name is "shared" or "all" or "common")
+        {
+            return Shared;
+        }
+
+        var host = OfficeHosts.All.FirstOrDefault(h => h.Key == name || h.ScopeAliases.Contains(name));
+        return (host ?? OfficeHosts.Default).Key;
+    }
 
     public static bool IsApplicable(string scope, OfficeAppType appType) =>
         string.Equals(scope, Shared, StringComparison.OrdinalIgnoreCase) ||

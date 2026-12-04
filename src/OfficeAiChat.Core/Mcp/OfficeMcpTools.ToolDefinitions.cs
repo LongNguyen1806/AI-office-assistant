@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Hosts;
 using OfficeAiChat.Core.Prompts;
 using OfficeAiChat.Core.Sandbox;
 using OfficeAiChat.Core.Scripting;
@@ -16,34 +17,16 @@ public sealed partial class OfficeMcpTools
 {
     private IReadOnlyList<McpTool> BuildTools()
     {
-        var toolkitHelpers = _adapter.AppType switch
-        {
-            OfficeAppType.Excel => " " + PromptBuilder.ExcelToolkitReference,
-            OfficeAppType.Word => " " + PromptBuilder.WordToolkitReference,
-            OfficeAppType.PowerPoint => " " + PromptBuilder.PowerPointToolkitReference,
-            _ => string.Empty
-        };
+        var host = OfficeHosts.Get(_adapter.AppType);
+        var toolkitHelpers = " " + host.ToolkitReference;
 
         // Name the app the script runs in, and only its toolkit: the AI otherwise mixes Word/Excel/PowerPoint idioms.
-        var (appName, toolkitVar) = _adapter.AppType switch
-        {
-            OfficeAppType.Excel => ("EXCEL", "xl"),
-            OfficeAppType.PowerPoint => ("POWERPOINT", "ppt"),
-            _ => ("WORD", "wd")
-        };
+        var (appName, toolkitVar) = (host.ScriptAppName, host.ToolkitVariable);
         var appIntro = $"Tài liệu đang mở là {appName} (COM late-bound, mọi giá trị là dynamic). ";
 
         // office_query only reads: name its read helpers; the full list with signatures is in office_run_script
         // (sent in the same tools list), so it is not repeated here.
-        var queryHelpers = " Hàm đọc: " + (_adapter.AppType switch
-        {
-            OfficeAppType.Excel => "xl.InspectSchema(rangeOrSheet, int? headerRows=null), xl.InspectSheetMetadata(sheetOrWorkbook), xl.QuerySql(string sql, rangeOrSheet), " +
-                                   "xl.FindFormulaErrors(rangeOrSheet), xl.ReconcileTables(leftRangeOrSheet, rightRangeOrSheet, string keyColumn, ...), xl.ReadValues(range), " +
-                                   "xl.LastUsedRow(sheet, int column=1), xl.InspectChart(chart), xl.ColName(int columnIndex), xl.ColIndex(string columnName)",
-            OfficeAppType.PowerPoint => "ppt.InspectSlideLayout(slide=null), ppt.InspectDeckOutline(pres=null), ppt.HexColor(hex)",
-            _ => "wd.Outline(int maxItems=200), wd.ReadText(int start=0, int maxChars=4000), wd.InspectStyles(doc=null), wd.InspectTables(doc=null), " +
-                 "wd.ReadTable(table, int maxRows=100, int maxCols=20), wd.HexColor(hex)"
-        }) + $". Chữ ký đầy đủ của mọi hàm {toolkitVar}.* nằm trong mô tả office_run_script.";
+        var queryHelpers = " Hàm đọc: " + host.QueryHelpers + $". Chữ ký đầy đủ của mọi hàm {toolkitVar}.* nằm trong mô tả office_run_script.";
         var comValueHelpers = "ComInt(x)/ComBool(x)/ComDouble(x)/ComStr(x) để đọc giá trị COM an toàn (không ép (int)/(bool)/(string) trực tiếp), ";
 
         // Data computed in office_run_python reaches the document through files, never retyped by the agent.
@@ -53,13 +36,8 @@ public sealed partial class OfficeMcpTools
                              "ReadSandboxFile(string fileName) → string, ListSandboxFiles() → string[], " +
                              "SandboxFilePath(string fileName) → đường dẫn đầy đủ của file trong OUTPUT_DIR để chèn ảnh/file (AddPicture, InsertFile) mà không cần liên kết thư mục.";
 
-        // Large documents (DOC/large-document-performance-process.md, section 7): the AI's own code is the remaining
-        // way to freeze Word on a big file, so say how to read it in parts and what not to touch.
-        var largeDocumentTip = _adapter.AppType == OfficeAppType.Word
-            ? " Tài liệu lớn: đọc theo khối bằng wd.Outline() (đề mục + vị trí ký tự) rồi wd.ReadText(start, maxChars); duyệt đoạn bằng foreach " +
-              "hoặc p.Next(), KHÔNG lặp doc.Paragraphs[i] theo chỉ số (Word đếm lại từ đầu mỗi lần, rất chậm). Biểu đồ liên kết file Excel ngoài: " +
-              "KHÔNG gọi Chart.SeriesCollection()/ChartData (làm Word treo hoặc đóng)."
-            : string.Empty;
+        // App-specific advice, such as how to read a large Word document without freezing Word.
+        var largeDocumentTip = host.ScriptTip;
 
         static JsonObject Schema(params (string Name, string Type, string Description, string[]? Enum)[] props)
         {

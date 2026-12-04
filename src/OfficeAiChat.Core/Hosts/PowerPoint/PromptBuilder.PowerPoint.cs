@@ -29,7 +29,7 @@ public static partial class PromptBuilder
         "ppt.RestyleDeckFonts(string fontName, float? minFontSize=null, string? textColorHex=null, pres=null) → count.";
 
     /// <summary>COM rules for PowerPoint in the [HƯỚNG DẪN VIẾT CODE C#] block of the rules file.</summary>
-    private static void AppendPowerPointComRules(StringBuilder sb)
+    internal static void AppendPowerPointComRules(StringBuilder sb)
     {
         sb.AppendLine("- COM PowerPoint: app = PowerPoint.Application, doc = ActivePresentation, targetRange = TextRange ghim/Selection, bộ công cụ `ppt` (chỉ có `ppt`).");
         sb.AppendLine("  * KIỂU: cờ là MsoTriState int (-1 bật, 0 tắt, -2 trộn): `.Font.Bold`/`.Italic`, `.Visible`, `shape.HasTable`/`.HasChart`/`.HasTextFrame`, `.TextFrame.HasText` — gán -1/0, kiểm tra bằng `ComBool(...)`; `.Left/.Top/.Width/.Height` là float (pt); `.Font.Color.RGB` là BGR.");

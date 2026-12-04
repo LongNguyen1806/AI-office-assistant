@@ -34,7 +34,7 @@ public static partial class PromptBuilder
         "(viết nội dung bằng Markdown: # heading, đoạn, - / 1. danh sách (thụt 2 dấu cách = cấp con), > trích dẫn, bảng | a | b |, **đậm**, *nghiêng*, `code` (Consolas nền xám), khối ```lang ... ``` (mỗi dòng code một đoạn Consolas nền xám, giữ thụt lề), dòng \\pagebreak; mặc định chèn cuối tài liệu, after = chèn sau đoạn chứa range đó).";
 
     /// <summary>COM rules for Word in the [HƯỚNG DẪN VIẾT CODE C#] block of the rules file.</summary>
-    private static void AppendWordComRules(StringBuilder sb)
+    internal static void AppendWordComRules(StringBuilder sb)
     {
         sb.AppendLine("- COM Word: app = Word.Application, doc = ActiveDocument, targetRange = Range ghim/Selection.Range, bộ công cụ `wd` (chỉ có `wd`).");
         sb.AppendLine("  * KIỂU: `.Font.Bold`/`.Italic`/`.Hidden`/`.ParagraphFormat.KeepTogether` là int (-1 bật, 0 tắt, 9999999 trộn) — gán -1/0; `.Font.Size`/`.Name` trả 9999999 / \"\" khi trộn; `.Range.Text` kết thúc `\\r` (ô bảng `\\r\\a`); `.Start/.End/.Count` là int; `range.Information(n)`: bool với n=12 (trong bảng), int với n=1/3 (số trang); `doc.Bookmarks.Exists(name)` là bool; `p.OutlineLevel` là int (1–9, 10=thân bài).");

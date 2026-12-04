@@ -40,7 +40,7 @@ public static partial class PromptBuilder
         "Các hàm Inspect*/Find*/QuerySql/Reconcile trả về CHUỖI báo cáo: chỉ cần Print(...) kết quả.";
 
     /// <summary>COM rules for Excel in the [HƯỚNG DẪN VIẾT CODE C#] block of the rules file.</summary>
-    private static void AppendExcelComRules(StringBuilder sb)
+    internal static void AppendExcelComRules(StringBuilder sb)
     {
         sb.AppendLine("- COM Excel: app = Excel.Application, doc = ActiveWorkbook, targetRange = Range ghim/Selection/UsedRange, bộ công cụ `xl` (chỉ có `xl`). Lấy sheet: `dynamic sheet = doc.ActiveSheet;` hoặc `targetRange.Worksheet`.");
         sb.AppendLine("  * KIỂU: `.Font.Bold`/`.Italic`/`.WrapText`/`.MergeCells` là bool (null nếu trộn) — gán true/false; `.Value2` là double/string/bool/null; `.Value` ô ngày là DateTime; `ws.Visible` là int (-1 hiện, 0 ẩn, 2 rất ẩn); `.Count`/`.Row`/`.Column` là int; `.Color` là double (BGR).");

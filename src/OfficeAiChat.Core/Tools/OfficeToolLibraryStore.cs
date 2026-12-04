@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using OfficeAiChat.Core.Abstractions;
+using OfficeAiChat.Core.Hosts;
 using OfficeAiChat.Core.Scripting;
 
 namespace OfficeAiChat.Core.Tools;
@@ -116,12 +117,7 @@ public sealed partial class OfficeToolLibraryStore
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    public static string AppFolder(OfficeAppType appType) => appType switch
-    {
-        OfficeAppType.Excel => "excel",
-        OfficeAppType.PowerPoint => "powerpoint",
-        _ => "word"
-    };
+    public static string AppFolder(OfficeAppType appType) => OfficeHosts.Get(appType).Key;
 
     public string GetAppDirectory(OfficeAppType appType) => Path.Combine(BaseDirectory, AppFolder(appType));
 
